@@ -1,0 +1,1067 @@
+import AppKit
+import Carbon.HIToolbox
+import CoreGraphics
+import Foundation
+import UniformTypeIdentifiers
+
+enum ClipboardItemKind: String, Codable {
+    case text
+    case image
+    case files
+}
+
+enum ClipboardFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case text = "Text"
+    case images = "Images"
+    case files = "Files"
+    case pinned = "Pinned"
+
+    var id: String { rawValue }
+}
+
+struct ClipboardItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    let kind: ClipboardItemKind
+    let text: String?
+    let imageFilename: String?
+    let filePaths: [String]?
+    let imageWidth: Int?
+    let imageHeight: Int?
+    let byteSize: Int?
+    let sourceAppName: String
+    let sourceBundleID: String
+    let timestamp: Date
+    var isPinned: Bool
+
+    init(
+        id: UUID = UUID(),
+        kind: ClipboardItemKind,
+        text: String? = nil,
+        imageFilename: String? = nil,
+        filePaths: [String]? = nil,
+        imageWidth: Int? = nil,
+        imageHeight: Int? = nil,
+        byteSize: Int? = nil,
+        sourceAppName: String,
+        sourceBundleID: String,
+        timestamp: Date = Date(),
+        isPinned: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.imageFilename = imageFilename
+        self.filePaths = filePaths
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+        self.byteSize = byteSize
+        self.sourceAppName = sourceAppName
+        self.sourceBundleID = sourceBundleID
+        self.timestamp = timestamp
+        self.isPinned = isPinned
+    }
+
+    var previewText: String {
+        switch kind {
+        case .text:
+            return (text ?? "")
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        case .image:
+            if let w = imageWidth, let h = imageHeight {
+                return "Image \(w)×\(h)"
+            }
+            return "Image (\(sourceAppName))"
+        case .files:
+            let paths = filePaths ?? []
+            if paths.count == 1 {
+                return URL(fileURLWithPath: paths[0]).lastPathComponent
+            } else if paths.count > 1 {
+                let first = URL(fileURLWithPath: paths[0]).lastPathComponent
+                return "\(paths.count) files: \(first), ..."
+            }
+            return "Files"
+        }
+    }
+
+    var formattedByteSize: String? {
+        guard let b = byteSize, b > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .file)
+    }
+}
+
+final class ClipboardUIState: ObservableObject {
+    @Published var items: [ClipboardItem] = []
+    @Published var selectedIndex: Int = 0
+    @Published var isVisible: Bool = false
+    @Published var searchQuery: String = ""
+    @Published var filter: ClipboardFilter = .all
+
+    var filteredItems: [ClipboardItem] {
+        let sorted = items.sorted { a, b in
+            if a.isPinned != b.isPinned { return a.isPinned }
+            return a.timestamp > b.timestamp
+        }
+
+        let byKind: [ClipboardItem]
+        switch filter {
+        case .all:
+            byKind = sorted
+        case .text:
+            byKind = sorted.filter { $0.kind == .text }
+        case .images:
+            byKind = sorted.filter { $0.kind == .image }
+        case .files:
+            byKind = sorted.filter { $0.kind == .files }
+        case .pinned:
+            byKind = sorted.filter { $0.isPinned }
+        }
+
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return byKind }
+        return byKind.filter { item in
+            item.previewText.lowercased().contains(q) ||
+            item.sourceAppName.lowercased().contains(q) ||
+            (item.filePaths?.contains { $0.lowercased().contains(q) } ?? false)
+        }
+    }
+}
+
+final class ClipboardManager: @unchecked Sendable {
+    static let shared = ClipboardManager()
+
+    let uiState = ClipboardUIState()
+
+    private let lock = NSLock()
+    private var _items: [ClipboardItem] = []
+    private var _isVisible: Bool = false
+    private var _selectedIndex: Int = 0
+    private var consumedKeyDowns = Set<CGKeyCode>()
+    private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var ignoreNextChangeCount: Int?
+    private var pollTimer: Timer?
+    private var imageCache: [String: NSImage] = [:]
+    private var screenshotDirFD: Int32 = -1
+    private var screenshotSource: DispatchSourceFileSystemObject?
+    private var seenScreenshotPaths = Set<String>()
+    private let screenshotQueue = DispatchQueue(label: "dev.phuc.wux-pro.screenshot-watch", qos: .utility)
+
+    private static let concealedTypes: Set<String> = [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+        "org.nspasteboard.AutoGeneratedType",
+        "com.agilebits.onepassword",
+        "de.petermaurer.TransientPasteboardType"
+    ]
+
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "heic", "bmp", "tiff", "tif"
+    ]
+
+    static var storageDirectory: URL {
+        ConfigStore.configDirectory.appendingPathComponent("clipboard", isDirectory: true)
+    }
+
+    static var historyURL: URL {
+        ConfigStore.configDirectory.appendingPathComponent("clipboard-history.json")
+    }
+
+    private init() {
+        loadFromDisk()
+    }
+
+    var isVisible: Bool {
+        lock.withLock { _isVisible }
+    }
+
+    var itemCount: Int {
+        lock.withLock { _items.count }
+    }
+
+    // MARK: - Lifecycle
+
+    func startMonitoring() {
+        stopMonitoring()
+        lastChangeCount = NSPasteboard.general.changeCount
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.pollPasteboard()
+        }
+        startScreenshotWatcher()
+        WuxLogger.shared.info("Clipboard", "Super Clipboard monitor started (\(itemCount) saved items)")
+    }
+
+    func stopMonitoring() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        stopScreenshotWatcher()
+    }
+
+    // MARK: - Automatic macOS Screenshot & Screen Recording Watcher
+
+    static func screenshotDirectoryURL() -> URL {
+        if let custom = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location"),
+           !custom.isEmpty {
+            let expanded = (custom as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded, isDirectory: true)
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+    }
+
+    static func isScreenCaptureFile(at url: URL) -> Bool {
+        let name = url.lastPathComponent
+        guard !name.hasPrefix(".") else { return false }
+        let ext = url.pathExtension.lowercased()
+        guard Self.imageExtensions.contains(ext) || ext == "mov" || ext == "mp4" else { return false }
+
+        // macOS stamps com.apple.metadata:kMDItemIsScreenCapture on every native screenshot & screen recording
+        let xattrSize = url.path.withCString { cPath in
+            getxattr(cPath, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, 0)
+        }
+        if xattrSize >= 0 {
+            return true
+        }
+        let lower = name.lowercased()
+        return lower.hasPrefix("screenshot ") || lower.hasPrefix("screen shot ") || lower.hasPrefix("screen recording ")
+    }
+
+    private func startScreenshotWatcher() {
+        stopScreenshotWatcher()
+        screenshotQueue.async { [weak self] in
+            guard let self = self else { return }
+            let dirURL = Self.screenshotDirectoryURL()
+            // Seed existing files so historical Desktop screenshots are not imported
+            if let existing = try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                self.lock.withLock {
+                    for u in existing { self.seenScreenshotPaths.insert(u.standardizedFileURL.path) }
+                }
+            }
+
+            let fd = open(dirURL.path, O_EVTONLY)
+            guard fd >= 0 else { return }
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename], queue: self.screenshotQueue)
+            source.setEventHandler { [weak self] in
+                self?.scheduleScreenshotScan(in: dirURL)
+            }
+            source.setCancelHandler {
+                close(fd)
+            }
+            self.lock.withLock {
+                self.screenshotDirFD = fd
+                self.screenshotSource = source
+            }
+            source.resume()
+        }
+    }
+
+    private func stopScreenshotWatcher() {
+        let src = lock.withLock { () -> DispatchSourceFileSystemObject? in
+            let s = screenshotSource
+            screenshotSource = nil
+            screenshotDirFD = -1
+            return s
+        }
+        src?.cancel()
+    }
+
+    private func scheduleScreenshotScan(in dirURL: URL) {
+        let cfg = ConfigStore.shared.snapshot.clipboard
+        guard cfg.enabled && cfg.autoCaptureScreenshots && !cfg.useRaycastClipboard else { return }
+
+        screenshotQueue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.scanNewScreenshots(in: dirURL)
+        }
+    }
+
+    private func scanNewScreenshots(in dirURL: URL) {
+        let cfg = ConfigStore.shared.snapshot.clipboard
+        guard cfg.enabled && cfg.autoCaptureScreenshots else { return }
+
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let now = Date()
+        for url in files {
+            let path = url.standardizedFileURL.path
+            let alreadySeen = lock.withLock { seenScreenshotPaths.contains(path) }
+            if alreadySeen { continue }
+
+            guard Self.isScreenCaptureFile(at: url) else {
+                lock.withLock { _ = seenScreenshotPaths.insert(path) }
+                continue
+            }
+
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            if let mod = values?.contentModificationDate, now.timeIntervalSince(mod) > 30 {
+                lock.withLock { _ = seenScreenshotPaths.insert(path) }
+                continue
+            }
+
+            let ext = url.pathExtension.lowercased()
+            if Self.imageExtensions.contains(ext) && cfg.captureImages {
+                guard let data = try? Data(contentsOf: url), !data.isEmpty,
+                      let img = NSImage(data: data) else { continue }
+                lock.withLock { _ = seenScreenshotPaths.insert(path) }
+
+                let pngData: Data
+                let w: Int
+                let h: Int
+                if ext == "png" {
+                    pngData = data
+                    (w, h) = pixelDimensions(of: img)
+                } else if let tiff = img.tiffRepresentation,
+                          let rep = NSBitmapImageRep(data: tiff),
+                          let converted = rep.representation(using: .png, properties: [:]) {
+                    pngData = converted
+                    w = rep.pixelsWide
+                    h = rep.pixelsHigh
+                } else {
+                    continue
+                }
+
+                addImageData(
+                    pngData,
+                    image: img,
+                    width: w,
+                    height: h,
+                    sourceAppName: "Screenshot",
+                    sourceBundleID: "com.apple.screencaptureui",
+                    maxItems: cfg.maxItems
+                )
+
+                // Also place onto NSPasteboard.general so immediate Ctrl+V works like Windows Snipping Tool!
+                DispatchQueue.main.async {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    let pbItem = NSPasteboardItem()
+                    pbItem.setData(pngData, forType: .png)
+                    if let tiff = img.tiffRepresentation {
+                        pbItem.setData(tiff, forType: .tiff)
+                    }
+                    pb.writeObjects([pbItem])
+                    self.ignoreNextChangeCount = pb.changeCount
+                    self.lastChangeCount = pb.changeCount
+                }
+            } else if (ext == "mov" || ext == "mp4") && cfg.captureFiles {
+                // Screen recordings grow until stopped; verify file size is stable across 0.5s
+                let size1 = (values?.fileSize) ?? 0
+                guard size1 > 0 else { continue }
+                screenshotQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self = self else { return }
+                    let size2 = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    guard size2 == size1 && size2 > 0 else {
+                        self.scheduleScreenshotScan(in: dirURL)
+                        return
+                    }
+                    let inserted = self.lock.withLock { self.seenScreenshotPaths.insert(path).inserted }
+                    guard inserted else { return }
+                    self.addFileItems([url], sourceAppName: "Screen Recording", sourceBundleID: "com.apple.screencaptureui", maxItems: cfg.maxItems)
+                    DispatchQueue.main.async {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.writeObjects([NSURL(fileURLWithPath: path)])
+                        self.ignoreNextChangeCount = pb.changeCount
+                        self.lastChangeCount = pb.changeCount
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - CGEventTap Entry Point
+
+    func handle(type: CGEventType, event: CGEvent, config: ClipboardConfig) -> EventTapAction {
+        guard config.enabled else { return .passThrough }
+
+        // If user clicks outside the overlay, dismiss cleanly (pass click through)
+        if (type == .leftMouseDown || type == .rightMouseDown) && isVisible {
+            let loc = event.location
+            DispatchQueue.main.async {
+                if !ClipboardOverlayController.shared.contains(axPoint: loc) {
+                    self.dismiss()
+                }
+            }
+            return .passThrough
+        }
+
+        guard type == .keyDown || type == .keyUp else { return .passThrough }
+
+        let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        let isKeyDown = (type == .keyDown)
+        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let mods = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
+
+        if !isKeyDown {
+            let wasConsumed = lock.withLock { consumedKeyDowns.remove(keyCode) != nil }
+            if wasConsumed {
+                return .consume
+            }
+        }
+
+        // Global trigger: Win + V (Command + V)
+        if keyCode == CGKeyCode(kVK_ANSI_V) && mods == .maskCommand {
+            if isKeyDown && !isAutoRepeat {
+                lock.withLock { _ = consumedKeyDowns.insert(keyCode) }
+                if config.useRaycastClipboard {
+                    runRaycastClipboard()
+                } else {
+                    toggleOverlay()
+                }
+            }
+            return .consume
+        }
+
+        guard isVisible else { return .passThrough }
+
+        // Overlay is open — handle keyboard navigation without stealing focus from target app
+        if isKeyDown {
+            lock.withLock { _ = consumedKeyDowns.insert(keyCode) }
+            switch Int(keyCode) {
+            case kVK_Escape:
+                dismiss()
+                return .consume
+            case kVK_DownArrow:
+                stepSelection(delta: 1)
+                return .consume
+            case kVK_Tab where !mods.contains(.maskShift):
+                stepSelection(delta: 1)
+                return .consume
+            case kVK_UpArrow:
+                stepSelection(delta: -1)
+                return .consume
+            case kVK_Tab where mods.contains(.maskShift):
+                stepSelection(delta: -1)
+                return .consume
+            case kVK_RightArrow where mods.isEmpty:
+                stepFilter(delta: 1)
+                return .consume
+            case kVK_LeftArrow where mods.isEmpty:
+                stepFilter(delta: -1)
+                return .consume
+            case kVK_Return, kVK_ANSI_KeypadEnter:
+                pasteSelected()
+                return .consume
+            case kVK_ANSI_P where mods.isEmpty:
+                togglePinSelected()
+                return .consume
+            case kVK_Delete where mods.isEmpty, kVK_ForwardDelete where mods.isEmpty:
+                deleteSelected()
+                return .consume
+            case kVK_ANSI_1...kVK_ANSI_9 where mods.isEmpty:
+                if let digit = digitIndex(for: keyCode) {
+                    pasteItem(atFilteredIndex: digit)
+                    return .consume
+                }
+            default:
+                break
+            }
+        }
+
+        return .consume
+    }
+
+    // MARK: - Pasteboard Polling (Files -> Images -> Text)
+
+    private func pollPasteboard() {
+        let cfg = ConfigStore.shared.snapshot.clipboard
+        guard cfg.enabled && !cfg.useRaycastClipboard else { return }
+
+        let pb = NSPasteboard.general
+        let currentCount = pb.changeCount
+        guard currentCount != lastChangeCount else { return }
+        lastChangeCount = currentCount
+
+        if let ignored = ignoreNextChangeCount, ignored == currentCount {
+            ignoreNextChangeCount = nil
+            return
+        }
+
+        // Skip password managers / concealed data
+        if cfg.ignorePasswordManagers, let types = pb.types {
+            for t in types {
+                if Self.concealedTypes.contains(t.rawValue) {
+                    return
+                }
+            }
+        }
+
+        let appName = FrontmostAppTracker.shared.name.isEmpty ? "Unknown" : FrontmostAppTracker.shared.name
+        let bundleID = FrontmostAppTracker.shared.bundleID
+
+        // 1. Check copied Files FIRST (Finder / HyprFM also put filenames into .string!)
+        if cfg.captureFiles {
+            let fileURLs = extractFileURLs(from: pb)
+            if !fileURLs.isEmpty {
+                addFileItems(fileURLs, sourceAppName: appName, sourceBundleID: bundleID, maxItems: cfg.maxItems)
+                return
+            }
+        }
+
+        // 2. Check copied Images SECOND (Chrome / Screenshots / Chat often put URL/HTML into .string alongside PNG!)
+        if cfg.captureImages, let imgPayload = extractImagePayload(from: pb) {
+            addImageData(
+                imgPayload.pngData,
+                image: imgPayload.image,
+                width: imgPayload.width,
+                height: imgPayload.height,
+                sourceAppName: appName,
+                sourceBundleID: bundleID,
+                maxItems: cfg.maxItems
+            )
+            return
+        }
+
+        // 3. Plain Text / Code / URL
+        if let str = pb.string(forType: .string), !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            addTextItem(str, sourceAppName: appName, sourceBundleID: bundleID, maxItems: cfg.maxItems)
+        }
+    }
+
+    func extractFileURLs(from pb: NSPasteboard) -> [URL] {
+        var urls: [URL] = []
+        if let objects = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            urls = objects
+        } else if let items = pb.pasteboardItems {
+            for item in items {
+                if let raw = item.string(forType: .fileURL),
+                   let url = URL(string: raw),
+                   url.isFileURL {
+                    urls.append(url)
+                }
+            }
+        }
+        // Only treat as file copy when paths exist locally on disk
+        let fm = FileManager.default
+        var seen = Set<String>()
+        return urls.filter { url in
+            let path = url.standardizedFileURL.path
+            guard !path.isEmpty, fm.fileExists(atPath: path), !seen.contains(path) else { return false }
+            seen.insert(path)
+            return true
+        }
+    }
+
+    private struct ImagePayload {
+        let pngData: Data
+        let image: NSImage
+        let width: Int
+        let height: Int
+    }
+
+    private func extractImagePayload(from pb: NSPasteboard) -> ImagePayload? {
+        let types = Set((pb.types ?? []).map(\.rawValue))
+        let hasPNG = types.contains(NSPasteboard.PasteboardType.png.rawValue)
+        let hasTIFF = types.contains(NSPasteboard.PasteboardType.tiff.rawValue)
+        let hasJPEG = types.contains("public.jpeg")
+        let hasHEIC = types.contains("public.heic")
+        let hasGIF = types.contains("com.compuserve.gif")
+        let hasAnyImageType = hasPNG || hasTIFF || hasJPEG || hasHEIC || hasGIF
+
+        guard hasAnyImageType else { return nil }
+
+        // Avoid misclassifying rich-text copies (Word/Pages/Notes) that include an RTF + TIFF snapshot:
+        // Real image copies either have PNG/JPEG/HEIC/GIF OR have no text/RTF payload.
+        let hasRTF = types.contains(NSPasteboard.PasteboardType.rtf.rawValue) || types.contains(NSPasteboard.PasteboardType.rtfd.rawValue)
+        let hasPlainText = (pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        if !hasPNG && !hasJPEG && !hasHEIC && !hasGIF && (hasRTF || hasPlainText) {
+            return nil
+        }
+
+        // Prefer raw PNG directly when available (fast & lossless for screenshots / browser images)
+        if let rawPNG = pb.data(forType: .png), let img = NSImage(data: rawPNG) {
+            let (w, h) = pixelDimensions(of: img)
+            return ImagePayload(pngData: rawPNG, image: img, width: w, height: h)
+        }
+
+        // Otherwise load via JPEG/TIFF/NSImage and normalize to PNG
+        let rawData = pb.data(forType: NSPasteboard.PasteboardType("public.jpeg"))
+            ?? pb.data(forType: .tiff)
+            ?? pb.data(forType: NSPasteboard.PasteboardType("public.heic"))
+            ?? pb.data(forType: NSPasteboard.PasteboardType("com.compuserve.gif"))
+
+        let image: NSImage?
+        if let d = rawData {
+            image = NSImage(data: d)
+        } else {
+            image = NSImage(pasteboard: pb)
+        }
+
+        guard let img = image,
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let pngData = rep.representation(using: .png, properties: [:]) else {
+            return nil
+        }
+        return ImagePayload(pngData: pngData, image: img, width: rep.pixelsWide, height: rep.pixelsHigh)
+    }
+
+    private func pixelDimensions(of image: NSImage) -> (Int, Int) {
+        if let rep = image.representations.first, rep.pixelsWide > 0 && rep.pixelsHigh > 0 {
+            return (rep.pixelsWide, rep.pixelsHigh)
+        }
+        return (Int(image.size.width.rounded()), Int(image.size.height.rounded()))
+    }
+
+    // MARK: - Add Items
+
+    func addTextItem(_ text: String, sourceAppName: String, sourceBundleID: String, maxItems: Int = 80) {
+        let trimmedCheck = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCheck.isEmpty else { return }
+
+        var changed: [ClipboardItem] = []
+        lock.withLock {
+            if let existingIdx = _items.firstIndex(where: { $0.kind == .text && $0.text == text }) {
+                let wasPinned = _items[existingIdx].isPinned
+                _items.remove(at: existingIdx)
+                let updated = ClipboardItem(
+                    kind: .text,
+                    text: text,
+                    byteSize: text.utf8.count,
+                    sourceAppName: sourceAppName,
+                    sourceBundleID: sourceBundleID,
+                    isPinned: wasPinned
+                )
+                _items.insert(updated, at: 0)
+            } else {
+                let item = ClipboardItem(
+                    kind: .text,
+                    text: text,
+                    byteSize: text.utf8.count,
+                    sourceAppName: sourceAppName,
+                    sourceBundleID: sourceBundleID
+                )
+                _items.insert(item, at: 0)
+            }
+            pruneLocked(maxItems: maxItems)
+            changed = _items
+        }
+        publishAndSave(changed)
+    }
+
+    func addFileItems(_ urls: [URL], sourceAppName: String, sourceBundleID: String, maxItems: Int = 80) {
+        let paths = urls.map { $0.standardizedFileURL.path }
+        guard !paths.isEmpty else { return }
+
+        var totalBytes = 0
+        for p in paths {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: p),
+               let sz = attrs[.size] as? NSNumber {
+                totalBytes += sz.intValue
+            }
+        }
+
+        var changed: [ClipboardItem] = []
+        lock.withLock {
+            if let existingIdx = _items.firstIndex(where: { $0.kind == .files && $0.filePaths == paths }) {
+                let wasPinned = _items[existingIdx].isPinned
+                _items.remove(at: existingIdx)
+                let updated = ClipboardItem(
+                    kind: .files,
+                    filePaths: paths,
+                    byteSize: totalBytes > 0 ? totalBytes : nil,
+                    sourceAppName: sourceAppName,
+                    sourceBundleID: sourceBundleID,
+                    isPinned: wasPinned
+                )
+                _items.insert(updated, at: 0)
+            } else {
+                let item = ClipboardItem(
+                    kind: .files,
+                    filePaths: paths,
+                    byteSize: totalBytes > 0 ? totalBytes : nil,
+                    sourceAppName: sourceAppName,
+                    sourceBundleID: sourceBundleID
+                )
+                _items.insert(item, at: 0)
+            }
+            pruneLocked(maxItems: maxItems)
+            changed = _items
+        }
+        publishAndSave(changed)
+        WuxLogger.shared.info("Clipboard", "Captured \(paths.count) file(s) from \(sourceAppName)")
+    }
+
+    func addImageItem(_ image: NSImage, sourceAppName: String, sourceBundleID: String, maxItems: Int = 80) {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let pngData = rep.representation(using: .png, properties: [:]) else {
+            return
+        }
+        addImageData(
+            pngData,
+            image: image,
+            width: rep.pixelsWide,
+            height: rep.pixelsHigh,
+            sourceAppName: sourceAppName,
+            sourceBundleID: sourceBundleID,
+            maxItems: maxItems
+        )
+    }
+
+    func addImageData(
+        _ pngData: Data,
+        image: NSImage,
+        width: Int,
+        height: Int,
+        sourceAppName: String,
+        sourceBundleID: String,
+        maxItems: Int = 80
+    ) {
+        // Cap single clipboard image at 25 MB
+        guard pngData.count <= 25 * 1024 * 1024 else { return }
+
+        let filename = "\(UUID().uuidString).png"
+        do {
+            try FileManager.default.createDirectory(at: Self.storageDirectory, withIntermediateDirectories: true)
+            try pngData.write(to: Self.storageDirectory.appendingPathComponent(filename), options: .atomic)
+        } catch {
+            WuxLogger.shared.error("Clipboard", "Failed saving clipboard image: \(error.localizedDescription)")
+            return
+        }
+
+        var changed: [ClipboardItem] = []
+        lock.withLock {
+            imageCache[filename] = image
+            let item = ClipboardItem(
+                kind: .image,
+                imageFilename: filename,
+                imageWidth: width > 0 ? width : nil,
+                imageHeight: height > 0 ? height : nil,
+                byteSize: pngData.count,
+                sourceAppName: sourceAppName,
+                sourceBundleID: sourceBundleID
+            )
+            _items.insert(item, at: 0)
+            pruneLocked(maxItems: maxItems)
+            changed = _items
+        }
+        publishAndSave(changed)
+        WuxLogger.shared.info("Clipboard", "Captured image \(width)x\(height) (\(pngData.count) B) from \(sourceAppName)")
+    }
+
+    func image(for item: ClipboardItem) -> NSImage? {
+        if item.kind == .image, let name = item.imageFilename {
+            if let cached = lock.withLock({ imageCache[name] }) {
+                return cached
+            }
+            let url = Self.storageDirectory.appendingPathComponent(name)
+            guard let img = NSImage(contentsOf: url) else { return nil }
+            lock.withLock { imageCache[name] = img }
+            return img
+        }
+        // Also provide thumbnail preview for single copied image files!
+        if item.kind == .files, let paths = item.filePaths, paths.count == 1 {
+            let path = paths[0]
+            let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+            if Self.imageExtensions.contains(ext), FileManager.default.fileExists(atPath: path) {
+                let cacheKey = "file:\(path)"
+                if let cached = lock.withLock({ imageCache[cacheKey] }) {
+                    return cached
+                }
+                if let img = NSImage(contentsOfFile: path) {
+                    lock.withLock { imageCache[cacheKey] = img }
+                    return img
+                }
+            }
+        }
+        return nil
+    }
+
+    func pngData(for item: ClipboardItem) -> Data? {
+        guard let name = item.imageFilename else { return nil }
+        return try? Data(contentsOf: Self.storageDirectory.appendingPathComponent(name))
+    }
+
+    func fileIcon(for item: ClipboardItem) -> NSImage {
+        if let first = item.filePaths?.first, FileManager.default.fileExists(atPath: first) {
+            return NSWorkspace.shared.icon(forFile: first)
+        }
+        return NSImage(systemSymbolName: "doc.fill", accessibilityDescription: "File") ?? NSImage()
+    }
+
+    // MARK: - Overlay Control & Actions
+
+    func toggleOverlay() {
+        if isVisible {
+            dismiss()
+        } else {
+            showOverlay()
+        }
+    }
+
+    func showOverlay() {
+        let snapshot = lock.withLock { () -> [ClipboardItem] in
+            _isVisible = true
+            _selectedIndex = 0
+            return _items
+        }
+
+        DispatchQueue.main.async {
+            self.uiState.items = snapshot
+            self.uiState.searchQuery = ""
+            self.uiState.selectedIndex = 0
+            self.uiState.isVisible = true
+            ClipboardOverlayController.shared.show()
+        }
+    }
+
+    func dismiss() {
+        lock.withLock {
+            _isVisible = false
+        }
+        DispatchQueue.main.async {
+            self.uiState.isVisible = false
+            ClipboardOverlayController.shared.hide()
+        }
+    }
+
+    func stepSelection(delta: Int) {
+        DispatchQueue.main.async {
+            let count = self.uiState.filteredItems.count
+            guard count > 0 else { return }
+            let next = (self.uiState.selectedIndex + delta + count) % count
+            self.uiState.selectedIndex = next
+            self.lock.withLock { self._selectedIndex = next }
+        }
+    }
+
+    func stepFilter(delta: Int) {
+        DispatchQueue.main.async {
+            let all = ClipboardFilter.allCases
+            guard let cur = all.firstIndex(of: self.uiState.filter) else { return }
+            let next = (cur + delta + all.count) % all.count
+            self.uiState.filter = all[next]
+            self.uiState.selectedIndex = 0
+            self.lock.withLock { self._selectedIndex = 0 }
+        }
+    }
+
+    func pasteSelected() {
+        DispatchQueue.main.async {
+            self.pasteItem(atFilteredIndex: self.uiState.selectedIndex)
+        }
+    }
+
+    func pasteItem(atFilteredIndex index: Int) {
+        DispatchQueue.main.async {
+            let list = self.uiState.filteredItems
+            guard index >= 0 && index < list.count else { return }
+            self.paste(item: list[index])
+        }
+    }
+
+    func writeToPasteboard(_ item: ClipboardItem, on pb: NSPasteboard = .general) {
+        pb.clearContents()
+
+        switch item.kind {
+        case .text:
+            if let text = item.text {
+                pb.setString(text, forType: .string)
+            }
+
+        case .image:
+            // Write BOTH PNG and TIFF so Web/Electron/Chat apps (Chrome, FPT Chat, Slack) and native macOS apps all paste cleanly!
+            let pbItem = NSPasteboardItem()
+            if let png = pngData(for: item) {
+                pbItem.setData(png, forType: .png)
+            }
+            if let img = image(for: item), let tiff = img.tiffRepresentation {
+                pbItem.setData(tiff, forType: .tiff)
+            }
+            pb.writeObjects([pbItem])
+
+        case .files:
+            let paths = (item.filePaths ?? []).filter { FileManager.default.fileExists(atPath: $0) }
+            let urls = paths.map { NSURL(fileURLWithPath: $0) }
+            if !urls.isEmpty {
+                pb.writeObjects(urls)
+            } else if let raw = item.filePaths, !raw.isEmpty {
+                // Fallback to paths string if files were deleted/moved
+                pb.setString(raw.joined(separator: "\n"), forType: .string)
+            }
+        }
+    }
+
+    func paste(item: ClipboardItem) {
+        let autoPaste = ConfigStore.shared.snapshot.clipboard.autoPasteOnSelect
+        dismiss()
+
+        let pb = NSPasteboard.general
+        writeToPasteboard(item, on: pb)
+        ignoreNextChangeCount = pb.changeCount
+        lastChangeCount = pb.changeCount
+
+        // Bump pasted item to top of history
+        var updated: [ClipboardItem] = []
+        lock.withLock {
+            if let idx = _items.firstIndex(where: { $0.id == item.id }) {
+                let old = _items.remove(at: idx)
+                let moved = ClipboardItem(
+                    id: old.id,
+                    kind: old.kind,
+                    text: old.text,
+                    imageFilename: old.imageFilename,
+                    filePaths: old.filePaths,
+                    imageWidth: old.imageWidth,
+                    imageHeight: old.imageHeight,
+                    byteSize: old.byteSize,
+                    sourceAppName: old.sourceAppName,
+                    sourceBundleID: old.sourceBundleID,
+                    timestamp: Date(),
+                    isPinned: old.isPinned
+                )
+                _items.insert(moved, at: 0)
+            }
+            updated = _items
+        }
+        publishAndSave(updated)
+
+        if autoPaste {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                EventTapManager.postSyntheticKeyPress(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+            }
+        }
+    }
+
+    func togglePinSelected() {
+        DispatchQueue.main.async {
+            let list = self.uiState.filteredItems
+            let idx = self.uiState.selectedIndex
+            guard idx >= 0 && idx < list.count else { return }
+            self.togglePin(itemID: list[idx].id)
+        }
+    }
+
+    func togglePin(itemID: UUID) {
+        var updated: [ClipboardItem] = []
+        lock.withLock {
+            if let idx = _items.firstIndex(where: { $0.id == itemID }) {
+                _items[idx].isPinned.toggle()
+            }
+            updated = _items
+        }
+        publishAndSave(updated)
+    }
+
+    func deleteSelected() {
+        DispatchQueue.main.async {
+            let list = self.uiState.filteredItems
+            let idx = self.uiState.selectedIndex
+            guard idx >= 0 && idx < list.count else { return }
+            self.delete(itemID: list[idx].id)
+        }
+    }
+
+    func delete(itemID: UUID) {
+        var removedFilename: String?
+        var updated: [ClipboardItem] = []
+        lock.withLock {
+            if let idx = _items.firstIndex(where: { $0.id == itemID }) {
+                removedFilename = _items[idx].imageFilename
+                _items.remove(at: idx)
+            }
+            updated = _items
+        }
+        if let f = removedFilename {
+            removeImageFile(f)
+        }
+        publishAndSave(updated)
+    }
+
+    func clearUnpinned() {
+        var removedFiles: [String] = []
+        var updated: [ClipboardItem] = []
+        lock.withLock {
+            removedFiles = _items.filter { !$0.isPinned }.compactMap(\.imageFilename)
+            _items.removeAll { !$0.isPinned }
+            updated = _items
+        }
+        for f in removedFiles { removeImageFile(f) }
+        publishAndSave(updated)
+        WuxLogger.shared.info("Clipboard", "Cleared unpinned clipboard history")
+    }
+
+    // MARK: - Persistence & Helpers
+
+    private func pruneLocked(maxItems: Int) {
+        let cap = max(10, maxItems)
+        var unpinnedIndices = _items.indices.filter { !_items[$0].isPinned }
+        while _items.count > cap, let lastIdx = unpinnedIndices.popLast() {
+            if let f = _items[lastIdx].imageFilename {
+                removeImageFile(f)
+            }
+            _items.remove(at: lastIdx)
+        }
+    }
+
+    private func removeImageFile(_ filename: String) {
+        imageCache.removeValue(forKey: filename)
+        try? FileManager.default.removeItem(at: Self.storageDirectory.appendingPathComponent(filename))
+    }
+
+    private func publishAndSave(_ snapshot: [ClipboardItem]) {
+        DispatchQueue.main.async {
+            self.uiState.items = snapshot
+            let count = self.uiState.filteredItems.count
+            if count == 0 {
+                self.uiState.selectedIndex = 0
+            } else {
+                self.uiState.selectedIndex = min(self.uiState.selectedIndex, count - 1)
+            }
+        }
+        saveToDisk(snapshot)
+    }
+
+    private func loadFromDisk() {
+        guard let data = try? Data(contentsOf: Self.historyURL),
+              let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data) else {
+            return
+        }
+        lock.withLock {
+            _items = decoded
+        }
+        DispatchQueue.main.async {
+            self.uiState.items = decoded
+        }
+    }
+
+    private func saveToDisk(_ items: [ClipboardItem]) {
+        do {
+            try FileManager.default.createDirectory(at: ConfigStore.configDirectory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(items)
+            try data.write(to: Self.historyURL, options: .atomic)
+        } catch {
+            WuxLogger.shared.error("Clipboard", "Failed saving history: \(error.localizedDescription)")
+        }
+    }
+
+    private func runRaycastClipboard() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["raycast://extensions/raycast/clipboard-history/clipboard-history"]
+            try? proc.run()
+        }
+    }
+
+    private func digitIndex(for keyCode: CGKeyCode) -> Int? {
+        switch Int(keyCode) {
+        case kVK_ANSI_1: return 0
+        case kVK_ANSI_2: return 1
+        case kVK_ANSI_3: return 2
+        case kVK_ANSI_4: return 3
+        case kVK_ANSI_5: return 4
+        case kVK_ANSI_6: return 5
+        case kVK_ANSI_7: return 6
+        case kVK_ANSI_8: return 7
+        case kVK_ANSI_9: return 8
+        default: return nil
+        }
+    }
+}
