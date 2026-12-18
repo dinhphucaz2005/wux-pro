@@ -79,6 +79,7 @@ final class ScrollReversalFilter: @unchecked Sendable {
         lock.unlock()
 
         guard dropY || dropX else { return .passThrough }
+        if ScrollTrace.shared.enabled { ScrollTrace.shared.write("DROP stray tick dy=\(dy) dx=\(dx)") }
         if droppedCount % 25 == 0 {
             WuxLogger.shared.info("Scroll", "Dropped \(droppedCount) reverse wheel ticks so far")
         }

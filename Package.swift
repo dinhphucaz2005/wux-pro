@@ -7,12 +7,14 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "WuxPro", targets: ["WuxPro"])
+        .executable(name: "WuxPro", targets: ["WuxPro"]),
+        .library(name: "WuxCore", type: .dynamic, targets: ["WuxCore"])
     ],
     targets: [
-        .executableTarget(
-            name: "WuxPro",
-            path: "Sources/WuxPro",
+        .executableTarget(name: "WuxPro", path: "Sources/WuxPro"),
+        .target(
+            name: "WuxCore",
+            path: "Sources/WuxCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),

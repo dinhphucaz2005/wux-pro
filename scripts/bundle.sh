@@ -6,18 +6,17 @@ APP_NAME="WuxPro"
 BUNDLE_ID="dev.phuc.wux-pro"
 VERSION="1.0.0"
 BIN_PATH="$ROOT_DIR/.build/release/$APP_NAME"
+CORE_PATH="$ROOT_DIR/.build/release/libWuxCore.dylib"
 OUT_APP="$ROOT_DIR/dist/$APP_NAME.app"
 
-if [[ ! -x "$BIN_PATH" ]]; then
-    echo "Release binary not found at $BIN_PATH; building..."
-    (cd "$ROOT_DIR" && swift build -c release)
-fi
+(cd "$ROOT_DIR" && swift build -c release)
 
 rm -rf "$OUT_APP"
-mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
+mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources" "$OUT_APP/Contents/Frameworks"
 
 cp "$BIN_PATH" "$OUT_APP/Contents/MacOS/$APP_NAME"
 chmod +x "$OUT_APP/Contents/MacOS/$APP_NAME"
+cp "$CORE_PATH" "$OUT_APP/Contents/Frameworks/libWuxCore.dylib"
 
 cat > "$OUT_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -60,10 +59,5 @@ cp "$ROOT_DIR/Resources/AppIcon.icns" "$OUT_APP/Contents/Resources/AppIcon.icns"
 
 printf "APPL????" > "$OUT_APP/Contents/PkgInfo"
 
-SIGN_ID="${WUX_SIGN_IDENTITY:--}"
-if [[ "$SIGN_ID" == "-" ]]; then
-    codesign --force --deep --sign - -r="designated => identifier \"$BUNDLE_ID\"" "$OUT_APP" 2>/dev/null || true
-else
-    codesign --force --deep --sign "$SIGN_ID" "$OUT_APP" 2>/dev/null || true
-fi
+"$ROOT_DIR/scripts/sign.sh" "$OUT_APP"
 echo "Bundled: $OUT_APP"

@@ -31,7 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             // Wheel events: drop stray reverse ticks first, then ease what is left. No other module handles scroll.
             if type == .scrollWheel {
+                ScrollTrace.shared.input(event)
                 if case .consume = ScrollReversalFilter.shared.handle(event: event, config: cfg.mouse) { return .consume }
+                // Terminals scroll by whole rows (a raw notch = 3 rows); easing it into 1-2 px steps makes them crawl and stutter.
+                if FrontmostAppTracker.shared.isTerminal(config: cfg.keymap) { return .passThrough }
                 return SmoothScrollEngine.shared.handle(event: event, config: cfg.mouse)
             }
 
@@ -76,6 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.openSettingsWindow()
         }
 
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("dev.phuc.wux-pro.open-settings"), object: nil, queue: .main) { [weak self] _ in
+            self?.openSettingsWindow()
+        }
+
         ClipboardManager.shared.startMonitoring()
         MouseManager.shared.startMonitoring()
         TypingManager.shared.startMonitoring()
@@ -100,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func openSettingsWindow() {
         if let win = settingsWindow {
             win.makeKeyAndOrderFront(nil)
+            win.orderFrontRegardless()
             NSApp.activate(ignoringOtherApps: true)
             return
         }
@@ -114,7 +122,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.center()
         win.isReleasedWhenClosed = false
         win.contentView = NSHostingView(rootView: SettingsView())
+        win.level = .floating
+        win.collectionBehavior = [.moveToActiveSpace]
         win.makeKeyAndOrderFront(nil)
+        win.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         self.settingsWindow = win
     }

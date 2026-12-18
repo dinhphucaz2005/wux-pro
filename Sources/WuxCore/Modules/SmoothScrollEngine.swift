@@ -110,22 +110,23 @@ final class SmoothScrollEngine: @unchecked Sendable {
             timer = nil
         }
         lock.unlock()
-        if out.dx != 0 || out.dy != 0 { post(out.dx, out.dy, loc, fl) }
+        if out.dx != 0 || out.dy != 0 {
+            if ScrollTrace.shared.enabled { ScrollTrace.shared.write("out dy=\(out.dy) dx=\(out.dx)") }
+            post(out.dx, out.dy, loc, fl)
+        }
     }
 
-    /// Pixels of one axis: macOS' own point delta (keeps its acceleration), else fixed-point lines, else lines.
+    /// Fixed distance per notch in the wheel's direction. macOS' own deltas ramp 1 -> 25 -> 130 -> 190 px as the wheel spins,
+    /// which is the acceleration we want gone; scrollSpeed scales the fixed distance.
     private static func pixels(_ event: CGEvent, axis: Int) -> Double {
-        let point = event.getIntegerValueField(axis == 1 ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventPointDeltaAxis2)
-        if point != 0 { return Double(point) }
-        let fixed = event.getDoubleValueField(axis == 1 ? .scrollWheelEventFixedPtDeltaAxis1 : .scrollWheelEventFixedPtDeltaAxis2)
-        if fixed != 0 { return fixed * 10 }
-        return Double(event.getIntegerValueField(axis == 1 ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventDeltaAxis2)) * 10
+        let delta = ScrollReversalFilter.delta(event, axis: axis)
+        return Double(delta.signum()) * 70
     }
 
     private static func postToSystem(dx: Int32, dy: Int32, location: CGPoint, flags: CGEventFlags) {
         guard let src = CGEventSource(stateID: .privateState),
               let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
-        ev.location = location
+        ev.location = CGEvent(source: nil)?.location ?? location
         ev.flags = flags
         ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         ev.setIntegerValueField(.eventSourceUserData, value: WUX_SYNTHETIC_MARKER)

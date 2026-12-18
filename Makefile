@@ -1,8 +1,8 @@
-.PHONY: build release bundle install run clean verify
+.PHONY: build release bundle install core run clean verify
 
 BUILD_DIR ?= .build
 APP_BUNDLE ?= dist/WuxPro.app
-INSTALL_PATH ?= /Applications/WuxPro.app
+export INSTALL_PATH ?= /Applications/WuxPro.app
 
 build:
 	swift build
@@ -10,20 +10,30 @@ build:
 release:
 	swift build -c release
 
-bundle: release
+bundle:
 	./scripts/bundle.sh
 
+restart:
+	-pkill -x WuxPro
+	@sleep 1
+	open "$(INSTALL_PATH)"
+
 install: bundle
+	-pkill -x WuxPro
 	rm -rf "$(INSTALL_PATH)"
 	cp -R "$(APP_BUNDLE)" "$(INSTALL_PATH)"
 	@echo "Installed $(INSTALL_PATH)"
+	$(MAKE) restart
 
-run: bundle
-	open "$(APP_BUNDLE)"
+core:
+	./scripts/deploy-core.sh
+	$(MAKE) restart
+
+run: install
 
 verify: build
-	$(BUILD_DIR)/debug/WuxPro --self-test
-	$(BUILD_DIR)/debug/WuxPro --status
+	WUX_CORE=$(BUILD_DIR)/debug/libWuxCore.dylib $(BUILD_DIR)/debug/WuxPro --self-test
+	WUX_CORE=$(BUILD_DIR)/debug/libWuxCore.dylib $(BUILD_DIR)/debug/WuxPro --status
 
 clean:
 	swift package clean

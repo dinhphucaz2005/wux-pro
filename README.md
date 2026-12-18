@@ -25,10 +25,15 @@ Windows + Hyprland UX cho macOS, trong 1 app (`Swift`, ~20 MB RAM, không cần 
 Cần macOS 14+ và Swift toolchain.
 
 ```bash
-make verify     # build + self-test
-make install    # cài vào /Applications
-open -a /Applications/WuxPro.app
+scripts/setup-signing.sh   # một lần: tạo chứng chỉ ký cố định, rồi chạy lệnh security add-trusted-cert nó in ra
+make verify                # build + self-test
+make install               # build + cài /Applications/WuxPro.app và mở lại
+make core                  # chỉ build lại libWuxCore.dylib, thay vào app, ký lại, mở lại
 ```
+
+`WuxPro` là vỏ nhỏ nạp `Contents/Frameworks/libWuxCore.dylib` (toàn bộ logic nằm ở `Sources/WuxCore`). App được ký bằng chứng chỉ cố định `WuxPro Local Signing` nên quyền Accessibility/Screen Recording không mất khi build lại; chưa có chứng chỉ thì ký ad-hoc và quyền reset mỗi lần build. Chạy `WuxPro --status` từ terminal sẽ báo quyền của terminal, muốn kiểm tra thật hãy chạy qua `open -n -W --stdout out.txt /Applications/WuxPro.app --args --status`.
+
+Chuột: mỗi nấc cuộn đi một khoảng cố định (70 px × `mouse.scrollSpeed`), không dùng gia tốc của macOS; app terminal (`keymap.terminalBundleIDs`) nhận nấc cuộn nguyên bản. Tạo file `~/.config/wux-pro/scroll-trace.flag` để ghi `scroll-trace.log` khi cần chẩn đoán cuộn.
 
 Cấu hình: `~/.config/wux-pro/config.json` hoặc cửa sổ Settings trên menu bar.
 
