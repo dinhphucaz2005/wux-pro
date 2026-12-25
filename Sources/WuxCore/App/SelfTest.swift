@@ -495,6 +495,39 @@ func runSelfTest() -> Int32 {
         check("Config decodes legacy mouse block", false, "decode failed")
     }
 
+    // Build queue (temporary directory, real child processes)
+    do {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wux-build-test-\(getpid())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        var cfg = BuildConfig()
+        cfg.minFreeDiskGB = 0
+        cfg.jobs = 3
+        cfg.niceness = 0
+        var queue = BuildQueue(root: tmp, config: cfg)
+        queue.echo = false
+        queue.pollInterval = 0.05
+
+        let code = queue.run(command: ["/bin/sh", "-c", "echo jobs=$JOBS cmake=$CMAKE_BUILD_PARALLEL_LEVEL; exit 3"], cwd: "/")
+        let logName = (try? FileManager.default.contentsOfDirectory(atPath: queue.logsDir.path))?.first ?? ""
+        let log = (try? String(contentsOf: queue.logsDir.appendingPathComponent(logName), encoding: .utf8)) ?? ""
+        check("Build queue returns exit code", code == 3, "code=\(code)")
+        check("Build queue caps parallelism", log.contains("jobs=3 cmake=3"), log.trimmingCharacters(in: .newlines))
+
+        let group = DispatchGroup()
+        DispatchQueue.global().async(group: group) { _ = queue.run(command: ["/bin/sleep", "1"], cwd: "/") }
+        Thread.sleep(forTimeInterval: 0.3)
+        _ = queue.run(command: ["/usr/bin/true"], cwd: "/")
+        group.wait()
+        let runs = queue.history().suffix(2).sorted { $0.queuedAt < $1.queuedAt }
+        let serialized = runs.count == 2 && runs[1].startedAt! >= runs[0].finishedAt!
+        check("Build queue runs one build at a time", serialized)
+        check("Build queue is empty afterwards", queue.jobs().isEmpty)
+
+        var full = queue
+        full.config.minFreeDiskGB = 1_000_000
+        check("Build queue refuses on low disk", full.run(command: ["/usr/bin/true"], cwd: "/") == BuildQueue.refusedExitCode)
+    }
+
     print(failures == 0 ? "ALL SELF-TESTS PASSED" : "\(failures) SELF-TEST(S) FAILED")
     return failures == 0 ? 0 : 1
 }

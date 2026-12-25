@@ -259,6 +259,39 @@ struct DropdownConfig: Codable, Equatable {
     }
 }
 
+struct BuildConfig: Codable, Equatable {
+    var slots: Int = 1
+    var jobs: Int = 8
+    var minFreeDiskGB: Int = 20
+    var niceness: Int = 10
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = BuildConfig()
+        slots = try c.decodeIfPresent(Int.self, forKey: .slots) ?? d.slots
+        jobs = try c.decodeIfPresent(Int.self, forKey: .jobs) ?? d.jobs
+        minFreeDiskGB = try c.decodeIfPresent(Int.self, forKey: .minFreeDiskGB) ?? d.minFreeDiskGB
+        niceness = try c.decodeIfPresent(Int.self, forKey: .niceness) ?? d.niceness
+    }
+}
+
+struct BubbleConfig: Codable, Equatable {
+    var enabled: Bool = true
+    var x: Double?
+    var y: Double?
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        x = try c.decodeIfPresent(Double.self, forKey: .x)
+        y = try c.decodeIfPresent(Double.self, forKey: .y)
+    }
+}
+
 struct WuxConfig: Codable, Equatable {
     var version: Int = 1
     var general: GeneralConfig = GeneralConfig()
@@ -270,6 +303,8 @@ struct WuxConfig: Codable, Equatable {
     var typing: TypingConfig = TypingConfig()
     var clipboard: ClipboardConfig = ClipboardConfig()
     var dropdown: DropdownConfig = DropdownConfig()
+    var build: BuildConfig = BuildConfig()
+    var bubble: BubbleConfig = BubbleConfig()
 
     init() {}
 
@@ -286,6 +321,8 @@ struct WuxConfig: Codable, Equatable {
         typing = try c.decodeIfPresent(TypingConfig.self, forKey: .typing) ?? d.typing
         clipboard = try c.decodeIfPresent(ClipboardConfig.self, forKey: .clipboard) ?? d.clipboard
         dropdown = try c.decodeIfPresent(DropdownConfig.self, forKey: .dropdown) ?? d.dropdown
+        build = try c.decodeIfPresent(BuildConfig.self, forKey: .build) ?? d.build
+        bubble = try c.decodeIfPresent(BubbleConfig.self, forKey: .bubble) ?? d.bubble
     }
 }
 

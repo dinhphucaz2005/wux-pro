@@ -119,6 +119,8 @@ final class MenuBarController: NSObject {
         addToggle(menu, title: "Mouse Tweaks (Flat Speed & Side Buttons)", on: cfg.mouse.enabled, action: #selector(toggleMouse))
         addToggle(menu, title: "Low-Latency Typing (KeyRepeat & Text)", on: cfg.typing.enabled, action: #selector(toggleTyping))
 
+        addToggle(menu, title: "Floating Monitor Bubble", on: cfg.bubble.enabled, action: #selector(toggleBubble))
+
         menu.addItem(.separator())
 
         let openClip = NSMenuItem(title: "Open Super Clipboard", action: #selector(openClipboard), keyEquivalent: "")
@@ -157,6 +159,7 @@ final class MenuBarController: NSObject {
     @objc private func toggleSpaces() { ConfigStore.shared.config.spaceManager.enabled.toggle() }
     @objc private func toggleDrag() { ConfigStore.shared.config.windowDrag.enabled.toggle() }
     @objc private func toggleMouse() { ConfigStore.shared.config.mouse.enabled.toggle() }
+    @objc private func toggleBubble() { ConfigStore.shared.config.bubble.enabled.toggle() }
     @objc private func toggleTyping() { ConfigStore.shared.config.typing.enabled.toggle() }
     @objc private func grantAccessibility() { PermissionOnboarding.shared.show() }
     @objc private func openSettings() { onOpenSettings() }

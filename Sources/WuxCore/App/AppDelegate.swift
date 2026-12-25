@@ -83,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.openSettingsWindow()
         }
 
+        BubbleOverlay.shared.start()
         ClipboardManager.shared.startMonitoring()
         MouseManager.shared.startMonitoring()
         TypingManager.shared.startMonitoring()

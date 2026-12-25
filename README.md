@@ -37,4 +37,22 @@ Chuột: mỗi nấc cuộn đi một khoảng cố định (70 px × `mouse.scr
 
 Cấu hình: `~/.config/wux-pro/config.json` hoặc cửa sổ Settings trên menu bar.
 
+## Bubble monitor
+
+Bong bóng nổi trên mọi Space: vòng CPU, số build đang chạy/chờ, cảnh báo đĩa. Kéo để đổi chỗ (nhớ vị trí), bấm để mở bảng CPU/RAM/đĩa, hàng đợi build (huỷ được), tiến trình tốn CPU và ô hỏi trợ lý. Tắt trong menu bar (*Floating Monitor Bubble*).
+
+Trợ lý gọi `claude -p` (model `sonnet`, không có tool nào), mỗi câu hỏi gửi kèm số liệu máy, đường dẫn build và đuôi log của build lỗi gần nhất. Dùng từ terminal: `WuxPro --ask "..."`; `WuxPro --bubble-panel` mở/đóng bảng.
+
+## Hàng đợi build
+
+Nhiều agent ở nhiều worktree build qua đây để không tranh hết CPU và đĩa:
+
+```bash
+WuxPro --build-run -- make dev     # chờ tới lượt, chạy, trả đúng exit code
+WuxPro --build-status [--json]     # đang chạy/chờ, RAM, đĩa, log, thư mục build
+WuxPro --build-cancel <id>         # id (hoặc 4 ký tự cuối) lấy từ --build-status
+```
+
+Cấu hình trong `config.json`, khối `build`: `slots` (1 build cùng lúc), `jobs` (8, đặt qua `JOBS` và `CMAKE_BUILD_PARALLEL_LEVEL`), `minFreeDiskGB` (20, ít hơn thì từ chối với exit 75), `niceness` (10). Lệnh chạy không có stdin, stderr gộp vào stdout. Trạng thái và log ở `~/.config/wux-pro/build/`.
+
 CLI chẩn đoán: `WuxPro --status`, `--space-goto N`, `--dropdown-toggle`, `--all-desktops <bundle-id>`, `--self-test`.
