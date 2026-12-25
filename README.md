@@ -43,6 +43,20 @@ Bong bóng nổi trên mọi Space: vòng CPU, số build đang chạy/chờ, c�
 
 Trợ lý gọi `claude -p` (model `sonnet`, không có tool nào), mỗi câu hỏi gửi kèm số liệu máy, đường dẫn build và đuôi log của build lỗi gần nhất. Dùng từ terminal: `WuxPro --ask "..."`; `WuxPro --bubble-panel` mở/đóng bảng.
 
+## Agent Workspace
+
+Màn hình ảo 1920×1080 để agent chạy và điều khiển app mà không chiếm chuột, bàn phím hay focus của bạn.
+
+```bash
+WuxPro --agent run --log app.log -- ./build/bin/pulse_craft   # hoặc: --agent open App.app
+WuxPro --agent windows
+WuxPro --agent shot out.png --window <id>
+WuxPro --agent click 231 141 --window <id>                    # drag, scroll, type, key cmd+s
+WuxPro --agent stop                                           # tắt workspace và app trong đó
+```
+
+API là Unix socket `~/.config/wux-pro/agent.sock` (chỉ user hiện tại): mỗi kết nối gửi một dòng JSON như `{"cmd":"click","window":123,"x":231,"y":141}` và nhận một dòng trả lời. Server là tiến trình `--agent-serve` riêng, tự bật khi cần và tự đóng sau 15 phút không còn app. Dùng API riêng của macOS (`CGVirtualDisplay`, SkyLight) nên bản macOS mới có thể làm hỏng.
+
 ## Hàng đợi build
 
 Nhiều agent ở nhiều worktree build qua đây để không tranh hết CPU và đĩa:

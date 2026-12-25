@@ -157,6 +157,8 @@ final class WindowSwitcher: @unchecked Sendable {
         var results: [SwitcherWindowItem] = []
         var seenWIDs = Set<CGWindowID>()
 
+        let agentDisplay = AgentWorkspace.activeBounds()
+
         // Add on-screen windows in MRU/Z-order first
         for info in cgList {
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
@@ -166,6 +168,12 @@ final class WindowSwitcher: @unchecked Sendable {
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
                   bounds.width >= 80 && bounds.height >= 60 else {
+                continue
+            }
+
+            // Agent windows are not the user's: keep them out, including from the off-screen pass below.
+            if agentDisplay?.contains(bounds.origin) == true {
+                seenWIDs.insert(wid)
                 continue
             }
 

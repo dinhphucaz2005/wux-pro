@@ -12,8 +12,10 @@ let package = Package(
     ],
     targets: [
         .executableTarget(name: "WuxPro", path: "Sources/WuxPro"),
+        .target(name: "CVirtualDisplay", path: "Sources/CVirtualDisplay"),
         .target(
             name: "WuxCore",
+            dependencies: ["CVirtualDisplay"],
             path: "Sources/WuxCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),
