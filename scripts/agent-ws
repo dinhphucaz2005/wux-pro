@@ -1,0 +1,5 @@
+#!/bin/sh
+# The same verbs as agent-ws on Linux, served by WUX Pro. Usage and limits: docs/agent-ws.md
+app="${WUX_AGENT_APP:-/Applications/WuxPro.app}"
+[ -x "$app/Contents/MacOS/WuxPro" ] || { echo "agent-ws: WUX Pro is not installed at $app" >&2; exit 1; }
+exec "$app/Contents/MacOS/WuxPro" --agent "$@"

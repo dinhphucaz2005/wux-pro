@@ -31,7 +31,7 @@ func handleCLI(_ args: [String]) -> Int32? {
           WuxPro --build-run -- CMD  Queue a heavy build, then run CMD with capped parallelism
           WuxPro --build-status [--json]  Running and queued builds, memory, disk, build folders
           WuxPro --build-cancel ID Cancel a queued or running build
-          WuxPro --agent CMD      Agent workspace: run and drive apps without taking focus (--agent for help)
+          WuxPro --agent CMD      Agent workspace (agent-ws): run and drive apps without taking focus (--agent for help)
           WuxPro --bubble-panel   Show/hide the monitor panel of the running app's bubble
           WuxPro --ask QUESTION   Ask the assistant about this machine and its builds
           WuxPro --self-test      Run internal unit & integration smoke checks

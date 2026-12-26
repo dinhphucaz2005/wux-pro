@@ -3,8 +3,7 @@ import Darwin
 
 /// JSON-lines API over a user-only Unix socket: one request object per connection, one reply.
 enum AgentSocket {
-    // The account home, not $HOME: agents often run programs with an isolated HOME.
-    static let path = String(cString: getpwuid(getuid()).pointee.pw_dir) + "/.config/wux-pro/agent.sock"
+    static let path = AgentControl.dir + "/agent.sock"
 
     private static func withAddress<T>(_ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
         var address = sockaddr_un()
@@ -50,15 +49,18 @@ enum AgentSocket {
 
     static func serve() -> Int32 {
         signal(SIGPIPE, SIG_IGN)
-        if send(["cmd": "status"]) != nil { return 0 }
+        if send(["cmd": "ping"]) != nil { return 0 }
         NSApplication.shared.setActivationPolicy(.prohibited)
 
         let workspace = AgentWorkspace()
         do { try workspace.start() } catch {
-            WuxLogger.shared.error("Agent", "\((error as? AgentError)?.message ?? "\(error)")")
+            let message = (error as? AgentError)?.message ?? "\(error)"
+            WuxLogger.shared.error("Agent", message)
+            fputs("\(message)\n", stderr)
             return 1
         }
 
+        try? FileManager.default.createDirectory(atPath: AgentControl.dir, withIntermediateDirectories: true)
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         let mask = umask(0o177)
@@ -72,11 +74,21 @@ enum AgentSocket {
                 let client = accept(fd, nil, nil)
                 if client < 0 { continue }
                 let request = (try? JSONSerialization.jsonObject(with: readLine(client))) as? [String: Any] ?? [:]
-                if request["cmd"] as? String == "stop" {
+                let command = request["cmd"] as? String ?? ""
+                // Checked again here so a direct socket client is held to the lock too; "user" marks input from the viewer.
+                if ["adopt", "open", "stop", "click", "drag", "scroll", "type", "key"].contains(command),
+                   request["user"] as? Bool != true, AgentControl.isLocked {
+                    write(["ok": false, "locked": true, "error": AgentControl.lockedMessage], to: client)
+                    close(client)
+                    continue
+                }
+                if command == "stop" {
                     DispatchQueue.main.sync { workspace.terminateApps() }
+                    // The display stays until the idle timeout: recreating it reshuffles the user's displays,
+                    // and macOS may keep the old one online while the physical displays sleep.
                     write(["ok": true], to: client)
-                    unlink(path)
-                    exit(0)
+                    close(client)
+                    continue
                 }
                 let done = DispatchSemaphore(value: 0)
                 Task.detached {
@@ -85,7 +97,8 @@ enum AgentSocket {
                         reply["ok"] = true
                         write(reply, to: client)
                     } catch {
-                        write(["ok": false, "error": (error as? AgentError)?.message ?? error.localizedDescription], to: client)
+                        let message = (error as? AgentError)?.message ?? error.localizedDescription
+                        write(["ok": false, "error": message, "locked": message == AgentControl.lockedMessage], to: client)
                     }
                     done.signal()
                 }

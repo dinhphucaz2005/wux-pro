@@ -528,6 +528,17 @@ func runSelfTest() -> Int32 {
         check("Build queue refuses on low disk", full.run(command: ["/usr/bin/true"], cwd: "/") == BuildQueue.refusedExitCode)
     }
 
+    // Agent workspace command line (parsing only, nothing is started)
+    do {
+        let click = try? parseAgentCommand("click", ["10", "20", "--double", "--window", "7"])
+        check("Agent CLI parses click", click?["x"] as? Double == 10 && click?["y"] as? Double == 20 && click?["window"] as? Int == 7 && click?["double"] as? Bool == true)
+        check("Agent CLI rejects non-numbers", (try? parseAgentCommand("click", ["10", "a"])) == nil && (try? parseAgentCommand("drag", ["1", "2", "3"])) == nil)
+        let typed = try? parseAgentCommand("type", ["--window", "7", "--", "--double", "ok"])
+        check("Agent CLI types text after -- verbatim", typed?["text"] as? String == "--double ok" && typed?["double"] == nil)
+        let save = AgentWorkspace.parseKeys("super+s")
+        check("Agent keys accept Linux names", save?.0 == 1 && save?.1 == .maskCommand && AgentWorkspace.parseKeys("Return")?.0 == 36 && AgentWorkspace.parseKeys("hyper+s") == nil)
+    }
+
     print(failures == 0 ? "ALL SELF-TESTS PASSED" : "\(failures) SELF-TEST(S) FAILED")
     return failures == 0 ? 0 : 1
 }

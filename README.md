@@ -43,21 +43,19 @@ Bong bóng nổi trên mọi Space: vòng CPU, số build đang chạy/chờ, c�
 
 Trợ lý gọi `claude -p` (model `sonnet`, không có tool nào), mỗi câu hỏi gửi kèm số liệu máy, đường dẫn build và đuôi log của build lỗi gần nhất. Dùng từ terminal: `WuxPro --ask "..."`; `WuxPro --bubble-panel` mở/đóng bảng.
 
-## Agent Workspace
+## Agent Workspace (agent-ws)
 
-Màn hình ảo 1920×1080 để agent chạy và điều khiển app mà không chiếm chuột, bàn phím hay focus của bạn.
+Màn hình ảo 1920×1080 để agent chạy và điều khiển app mà không chiếm chuột, bàn phím hay focus của bạn; cùng bộ lệnh với `agent-ws` trên Linux, có khoá để bạn giành quyền điều khiển.
 
 ```bash
-WuxPro --agent run --log app.log -- ./build/bin/pulse_craft   # hoặc: --agent open App.app
-WuxPro --agent view                                            # cửa sổ chỉ xem, mirror workspace lên màn hình của bạn
-WuxPro --agent view --screen LF22T35                          # dành hẳn một màn hình để xem (được nhớ); --screen off để bỏ
-WuxPro --agent windows
-WuxPro --agent shot out.png --window <id>
-WuxPro --agent click 231 141 --window <id>                    # drag, scroll, type, key cmd+s
-WuxPro --agent stop                                           # tắt workspace và app trong đó
+make agent-ws                                  # một lần: cài lệnh agent-ws
+agent-ws run --log app.log -- ./build/bin/pulse_craft
+agent-ws windows
+agent-ws click 231 141 --window <id>
+agent-ws stop
 ```
 
-API là Unix socket `~/.config/wux-pro/agent.sock` (chỉ user hiện tại): mỗi kết nối gửi một dòng JSON như `{"cmd":"click","window":123,"x":231,"y":141}` và nhận một dòng trả lời. Server là tiến trình `--agent-serve` riêng, tự bật khi cần và tự đóng sau 15 phút không còn app. Dùng API riêng của macOS (`CGVirtualDisplay`, SkyLight) nên bản macOS mới có thể làm hỏng.
+Toàn bộ lệnh, cách xem/khoá và giới hạn trên macOS: [docs/agent-ws.md](docs/agent-ws.md). API bên dưới là Unix socket `~/.config/wux-pro/agent.sock` (chỉ user hiện tại), mỗi kết nối một dòng JSON.
 
 ## Hàng đợi build
 

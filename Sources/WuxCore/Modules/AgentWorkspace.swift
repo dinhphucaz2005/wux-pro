@@ -14,17 +14,19 @@ final class AgentWorkspace: @unchecked Sendable {
     private var display: CGVirtualDisplay?
     private var adopted = Set<pid_t>()
     private var userApp: NSRunningApplication?
+    private var userWindow: CGWindowID?
     private var timer: Timer?
     private var lastUsed = Date()
 
     static func isAgentDisplay(_ id: CGDirectDisplayID) -> Bool { CGDisplayVendorNumber(id) == displayVendorID }
 
-    /// Bounds of the agent display in any process, or nil when no workspace is running.
+    /// Area of the agent display(s) as seen from any process, or nil when there is none.
     static func activeBounds() -> CGRect? {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         CGGetActiveDisplayList(16, &ids, &count)
-        return ids.prefix(Int(count)).first(where: isAgentDisplay).map(CGDisplayBounds)
+        let agent = ids.prefix(Int(count)).filter(isAgentDisplay).map(CGDisplayBounds)
+        return agent.first.map { agent.dropFirst().reduce($0) { $0.union($1) } }
     }
 
     private var bounds: CGRect { display.map { CGDisplayBounds($0.displayID) } ?? .zero }
@@ -37,9 +39,15 @@ final class AgentWorkspace: @unchecked Sendable {
         descriptor.sizeInMillimeters = CGSize(width: 520, height: 292)
         descriptor.vendorID = Self.displayVendorID
         descriptor.productID = 1
-        descriptor.serialNum = 1
         descriptor.queue = .main
-        guard let virtual = CGVirtualDisplay(descriptor: descriptor) else { throw AgentError(message: "macOS has no virtual display support") }
+        // macOS can keep the display of a closed workspace online for a while (seen with the physical
+        // displays asleep) and refuses a second one with the same serial number.
+        var created: CGVirtualDisplay?
+        for serial in 1...8 where created == nil {
+            descriptor.serialNum = UInt32(serial)
+            created = CGVirtualDisplay(descriptor: descriptor)
+        }
+        guard let virtual = created else { throw AgentError(message: "macOS refused to create a virtual display") }
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = 0
         settings.modes = [CGVirtualDisplayMode(width: UInt(Self.size.width), height: UInt(Self.size.height), refreshRate: 60)]
@@ -47,6 +55,8 @@ final class AgentWorkspace: @unchecked Sendable {
         display = virtual
         RunLoop.main.run(until: Date().addingTimeInterval(1.0))
         parkDisplay()
+        try? FileManager.default.createDirectory(atPath: AgentControl.dir, withIntermediateDirectories: true)
+        try? String(virtual.displayID).write(toFile: AgentControl.displayPath, atomically: true, encoding: .utf8)
 
         userApp = NSWorkspace.shared.frontmostApplication
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
@@ -114,8 +124,14 @@ final class AgentWorkspace: @unchecked Sendable {
 
     func handle(_ request: [String: Any]) async throws -> [String: Any] {
         let command = request["cmd"] as? String ?? ""
-        if command != "status" { await MainActor.run { lastUsed = Date() } }
+        if command != "status" && command != "ping" { await MainActor.run { lastUsed = Date() } }
+        let fromUser = request["user"] as? Bool ?? false
+        if !fromUser, ["adopt", "open", "click", "drag", "scroll", "type", "key"].contains(command) {
+            AgentControl.note(command == "adopt" || command == "open" ? "run" : command)
+        }
         switch command {
+        case "ping":
+            return [:]
         case "status":
             let b = bounds
             return ["display": [b.minX, b.minY, b.width, b.height], "apps": adopted.map(Int.init)]
@@ -129,25 +145,40 @@ final class AgentWorkspace: @unchecked Sendable {
             configuration.activates = false
             configuration.createsNewApplicationInstance = true
             configuration.arguments = request["args"] as? [String] ?? []
+            let running = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
             let app = try await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: configuration)
+            // A single-instance app hands back the user's own process; adopting it would move their windows away.
+            guard !running.contains(app.processIdentifier) else {
+                throw AgentError(message: "this app is already running and does not start a second instance; it was left alone")
+            }
             await MainActor.run { _ = adopted.insert(app.processIdentifier) }
             return ["pid": Int(app.processIdentifier)]
         case "windows":
-            return ["windows": windows().map { ["id": Int($0.id), "pid": Int($0.pid), "title": $0.title,
-                                                "width": $0.frame.width, "height": $0.frame.height] }]
+            return ["windows": windows().map { ["id": Int($0.id), "pid": Int($0.pid), "app": $0.app, "title": $0.title,
+                                                "w": Int($0.frame.width), "h": Int($0.frame.height)] }]
         case "shot":
             guard let path = request["path"] as? String else { throw AgentError(message: "shot needs path") }
-            try await shot(window: request["window"] as? Int, to: path)
+            let whole = request["wholeDisplay"] as? Bool ?? false
+            let id = whole ? nil : request["window"] as? Int
+            // Without --window a shot must match what click would hit, so it needs exactly one window.
+            try await shot(window: whole || (id == nil && windows().isEmpty) ? nil : Int(try window(id).id), to: path)
             return ["path": path]
         case "click", "drag", "scroll", "type", "key":
-            try input(command, request, window: try window(request["window"] as? Int))
+            var local = request
+            let target: Window
+            if request["onDisplay"] as? Bool == true {
+                target = try userTarget(&local)
+            } else {
+                target = try window(request["window"] as? Int)
+            }
+            try input(command, local, window: target, fromUser: fromUser)
             return [:]
         default:
             throw AgentError(message: "unknown command \(command)")
         }
     }
 
-    private struct Window { let id: CGWindowID; let pid: pid_t; let title: String; let frame: CGRect }
+    private struct Window { let id: CGWindowID; let pid: pid_t; let app: String; let title: String; let frame: CGRect }
 
     /// Front-to-back windows of adopted apps.
     private func windows() -> [Window] {
@@ -157,19 +188,50 @@ final class AgentWorkspace: @unchecked Sendable {
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, owns(pid),
                   let dict = info[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: dict), frame.width > 1, frame.height > 1 else { return nil }
-            return Window(id: id, pid: pid, title: info[kCGWindowName as String] as? String ?? "", frame: frame)
+            return Window(id: id, pid: pid, app: info[kCGWindowOwnerName as String] as? String ?? "", title: info[kCGWindowName as String] as? String ?? "", frame: frame)
         }
     }
 
     private func window(_ id: Int?) throws -> Window {
         let all = windows()
-        guard let found = id.map({ wanted in all.first { $0.id == CGWindowID(wanted) } }) ?? all.first else {
-            throw AgentError(message: "no such agent window, see --agent windows")
+        guard let id else {
+            guard all.count == 1 else {
+                throw AgentError(message: all.isEmpty ? "no agent window, see agent-ws windows" : "pass --window ID, see: agent-ws windows")
+            }
+            return all[0]
         }
+        guard let found = all.first(where: { Int($0.id) == id }) else { throw AgentError(message: "no such agent window, see agent-ws windows") }
+        return found
+    }
+
+    /// Input from the viewer is in workspace coordinates: find the window there and make them window-relative.
+    /// Keys follow the window the user last pointed at.
+    private func userTarget(_ request: inout [String: Any]) throws -> Window {
+        let all = windows()
+        let origin = bounds.origin
+        let found: Window?
+        if let x = request["x"] as? Double, let y = request["y"] as? Double {
+            let at = CGPoint(x: origin.x + x, y: origin.y + y)
+            found = all.first { $0.frame.contains(at) }
+            guard let found else { throw AgentError(message: "nothing at that point of the workspace") }
+            userWindow = found.id
+            for (keys, value) in [(("x", "y"), (x, y)), (("x2", "y2"), (request["x2"] as? Double, request["y2"] as? Double))] as [((String, String), (Double?, Double?))] {
+                if let px = value.0, let py = value.1 {
+                    request[keys.0] = Double(origin.x - found.frame.minX) + px
+                    request[keys.1] = Double(origin.y - found.frame.minY) + py
+                }
+            }
+        } else {
+            found = all.first { $0.id == userWindow } ?? all.first
+        }
+        guard let found else { throw AgentError(message: "no agent window") }
         return found
     }
 
     private func shot(window id: Int?, to path: String) async throws {
+        if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true, id != nil {
+            throw AgentError(message: "the Mac's screen is locked: windows cannot be captured until the user unlocks it (input still works)")
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let filter: SCContentFilter
         let size: CGSize
@@ -194,7 +256,9 @@ final class AgentWorkspace: @unchecked Sendable {
         try png.write(to: URL(fileURLWithPath: path))
     }
 
-    private func input(_ command: String, _ request: [String: Any], window: Window) throws {
+    private func input(_ command: String, _ request: [String: Any], window: Window, fromUser: Bool) throws {
+        // The user can take over in the middle of a long drag or text; buttons and keys are still released.
+        func interrupted() -> Bool { !fromUser && AgentControl.isLocked }
         let source = CGEventSource(stateID: .privateState)
 
         func point(_ x: String, _ y: String) throws -> CGPoint {
@@ -232,7 +296,7 @@ final class AgentWorkspace: @unchecked Sendable {
             let to = try point("x2", "y2")
             mouse(.mouseMoved, from)
             mouse(.leftMouseDown, from)
-            for step in 1...20 {
+            for step in 1...20 where !interrupted() {
                 let t = CGFloat(step) / 20
                 mouse(.leftMouseDragged, CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t))
             }
@@ -240,15 +304,21 @@ final class AgentWorkspace: @unchecked Sendable {
         case "scroll":
             let at = try point("x", "y")
             mouse(.mouseMoved, at)
-            let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                wheel1: Int32(request["dy"] as? Double ?? 0), wheel2: Int32(request["dx"] as? Double ?? 0), wheel3: 0)
-            guard let event else { break }
-            event.location = at
-            BackgroundInput.address(event, window: window.id, local: CGPoint(x: at.x - window.frame.minX, y: at.y - window.frame.minY))
-            post(event)
+            // One line event per wheel notch. A positive wheel value scrolls up, the opposite of DY.
+            let lines = request["pixels"] as? Bool != true
+            let dy = Int32(max(-2000, min(2000, request["dy"] as? Double ?? 0)))
+            let steps = lines ? min(Int(abs(dy)), 100) : 1
+            let value: Int32 = lines ? -dy.signum() : -dy
+            for _ in 0..<steps where !interrupted() {
+                guard let event = CGEvent(scrollWheelEvent2Source: source, units: lines ? .line : .pixel, wheelCount: 1,
+                                          wheel1: value, wheel2: 0, wheel3: 0) else { break }
+                event.location = at
+                BackgroundInput.address(event, window: window.id, local: CGPoint(x: at.x - window.frame.minX, y: at.y - window.frame.minY))
+                post(event)
+            }
         case "type":
             guard let text = request["text"] as? String else { throw AgentError(message: "type needs text") }
-            for character in text {
+            for character in text where !interrupted() {
                 var units = Array(String(character).utf16)
                 for down in [true, false] {
                     let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
@@ -257,23 +327,43 @@ final class AgentWorkspace: @unchecked Sendable {
                 }
             }
         case "key":
-            var parts = (request["keys"] as? String ?? "").lowercased().split(separator: "+").map(String.init)
-            guard let name = parts.popLast(), let code = Self.keyCodes[name] else { throw AgentError(message: "unknown key, use e.g. cmd+shift+s, enter, esc") }
-            var flags: CGEventFlags = []
-            for modifier in parts {
-                switch modifier {
-                case "cmd": flags.insert(.maskCommand)
-                case "shift": flags.insert(.maskShift)
-                case "alt": flags.insert(.maskAlternate)
-                case "ctrl": flags.insert(.maskControl)
-                default: throw AgentError(message: "unknown modifier \(modifier)")
+            // A key pressed by the user in the viewer arrives as a raw key code.
+            if let code = request["code"] as? Int {
+                let flags = CGEventFlags(rawValue: request["flags"] as? UInt64 ?? 0)
+                var units = Array((request["text"] as? String ?? "").utf16)
+                for down in [true, false] {
+                    let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: down)
+                    if !units.isEmpty { event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units) }
+                    post(event, flags: flags)
                 }
+            } else {
+                guard let (code, flags) = Self.parseKeys(request["keys"] as? String ?? "") else {
+                    throw AgentError(message: "unknown key, use e.g. cmd+shift+s, enter, esc")
+                }
+                post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true), flags: flags)
+                post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false), flags: flags)
             }
-            post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true), flags: flags)
-            post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false), flags: flags)
         default:
             break
         }
+        if interrupted() { throw AgentError(message: AgentControl.lockedMessage) }
+    }
+
+    /// "cmd+shift+s" to a key code and modifiers; the Linux names (super, control, return) are accepted too.
+    static func parseKeys(_ combination: String) -> (CGKeyCode, CGEventFlags)? {
+        var parts = combination.lowercased().split(separator: "+").map(String.init)
+        guard let name = parts.popLast(), let code = keyCodes[["return": "enter", "escape": "esc"][name] ?? name] else { return nil }
+        var flags: CGEventFlags = []
+        for modifier in parts {
+            switch modifier {
+            case "cmd", "super", "logo": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "alt", "option": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            default: return nil
+            }
+        }
+        return (code, flags)
     }
 
     private static let keyCodes: [String: CGKeyCode] = [

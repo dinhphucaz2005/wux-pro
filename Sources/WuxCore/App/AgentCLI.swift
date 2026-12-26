@@ -3,89 +3,153 @@ import Darwin
 import Foundation
 
 private let agentUsage = """
-Usage: WuxPro --agent <command>   (coordinates are pixels of the window's screenshot)
-  start | status | stop            Virtual display where agent apps live; stop also quits them
-  run [--log FILE] -- CMD...       Start a program inside the workspace with your env and cwd
-  open APP.app [args...]           Start an app bundle inside the workspace
-  view [--screen NAME|off]         Mirror the workspace in a window, or full screen on a monitor
-                                   reserved for it (remembered; opens with start, run and open)
-  windows                          Windows of agent apps, frontmost first
-  shot FILE.png [--window ID]      Capture a window, or the whole agent display
-  click X Y [--double] [--right]   [--window ID]
-  drag X Y X2 Y2                   [--window ID]
-  scroll X Y DY [DX]               [--window ID]
-  type TEXT | key cmd+shift+s      [--window ID]
+Usage: agent-ws <command>   (also: WuxPro --agent <command>; coordinates are pixels of the window's screenshot)
+  run [--log FILE] -- CMD...   Start a program inside the workspace with your env and cwd
+  open APP.app [args...]       Start a new instance of an app bundle inside the workspace
+  windows | status             Windows of agent apps, frontmost first
+  shot FILE.png [--window ID]  Capture a window (--display: the whole workspace)
+  click X Y [--double] [--right] [--window ID]
+  drag X Y X2 Y2 [--window ID]
+  scroll X Y DY [--window ID]  positive DY scrolls down, in wheel notches
+  type TEXT | key cmd+s        [--window ID]
+  notify TITLE [BODY]          macOS notification, when the user has to decide something
+  view [--screen NAME|off]     Mirror the workspace in a window, or full screen on a monitor
+                               reserved for it (remembered; opens with start, run and open)
+  start | stop                 Create the workspace; stop quits every app in it (the empty display closes after 15 min)
+--window can be left out when there is only one window.
+While the user holds the lock, run, open, stop and input commands exit with code 3.
 """
+
+private let inputCommands: Set<String> = ["click", "drag", "scroll", "type", "key"]
+
+struct AgentUsageError: Error { let message: String }
+
+/// The request an agent command line stands for; `run` and `notify` are handled by the caller.
+func parseAgentCommand(_ command: String, _ arguments: [String]) throws -> [String: Any] {
+    var request: [String: Any] = ["cmd": command == "status" ? "windows" : command]
+    func absolute(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
+
+    // Everything after `open APP` belongs to the app, and `--` ends our own options.
+    if command == "open" {
+        var args = arguments
+        guard !args.isEmpty else { throw AgentUsageError(message: "open needs an .app path") }
+        request["path"] = absolute(args.removeFirst())
+        if args.first == "--" { args.removeFirst() }
+        request["args"] = args
+        return request
+    }
+
+    var positional: [String] = []
+    var rest = arguments[...]
+    while let arg = rest.popFirst() {
+        switch arg {
+        case "--": positional += rest; rest = []
+        case "--window":
+            guard let id = rest.popFirst().flatMap({ Int($0) }) else { throw AgentUsageError(message: "--window needs a window id") }
+            request["window"] = id
+        case "--screen":
+            guard let name = rest.popFirst() else { throw AgentUsageError(message: "--screen needs a monitor name or off") }
+            request["screen"] = name
+        case "--double": request["double"] = true
+        case "--right": request["right"] = true
+        case "--display": request["wholeDisplay"] = true
+        default: positional.append(arg)
+        }
+    }
+
+    func numbers(_ keys: [String]) throws {
+        let values = positional.compactMap { Int($0) }
+        guard positional.count == keys.count, values.count == keys.count else {
+            throw AgentUsageError(message: "\(command) needs whole numbers: \(keys.joined(separator: " "))")
+        }
+        for (key, value) in zip(keys, values) { request[key] = Double(value) }
+    }
+
+    switch command {
+    case "start", "status", "stop", "windows", "view": break
+    case "shot":
+        guard let file = positional.first else { throw AgentUsageError(message: "shot needs a file") }
+        request["path"] = absolute(file)
+    case "click": try numbers(["x", "y"])
+    case "drag": try numbers(["x", "y", "x2", "y2"])
+    case "scroll": try numbers(["x", "y", "dy"])
+    case "type": request["text"] = positional.joined(separator: " ")
+    case "key":
+        guard let keys = positional.first else { throw AgentUsageError(message: "key needs a combination") }
+        request["keys"] = keys
+    default: throw AgentUsageError(message: "unknown command \(command)")
+    }
+    return request
+}
+
+/// Chromium hands new windows to an already running instance of the same profile, outside the workspace.
+private func isolatedBrowserArgs(_ program: String, _ args: [String]) -> [String] {
+    let name = URL(fileURLWithPath: program).deletingPathExtension().lastPathComponent.lowercased()
+    guard ["google chrome", "chromium", "microsoft edge", "brave browser"].contains(name),
+          !args.contains(where: { $0.hasPrefix("--user-data-dir") }) else { return args }
+    return args + ["--user-data-dir=\(AgentControl.dir)/browser-\(name.replacingOccurrences(of: " ", with: "-"))", "--no-first-run"]
+}
 
 func runAgentCLI(_ arguments: [String]) -> Int32 {
     var args = arguments
     guard !args.isEmpty else { print(agentUsage); return 2 }
     let command = args.removeFirst()
-    var request: [String: Any] = ["cmd": command]
+    if ["help", "--help", "-h"].contains(command) { print(agentUsage); return 0 }
 
-    var program: [String] = []
-    if let separator = args.firstIndex(of: "--") {
-        program = Array(args[(separator + 1)...])
-        args = Array(args[..<separator])
-    }
-    func option(_ name: String) -> String? {
-        guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
-        defer { args.removeSubrange(i...(i + 1)) }
-        return args[i + 1]
-    }
-    func flag(_ name: String) -> Bool {
-        guard let i = args.firstIndex(of: name) else { return false }
-        args.remove(at: i)
-        return true
-    }
-    func numbers(_ keys: [String]) {
-        for (key, value) in zip(keys, args) { request[key] = Double(value) }
-    }
-    func absolute(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
-
-    let screen = option("--screen")
-    let window = option("--window")
-    if let window { request["window"] = Int(window) ?? -1 }
-
-    switch command {
-    case "start", "status", "stop", "windows", "view": break
-    case "run": break
-    case "open":
-        guard !args.isEmpty else { print(agentUsage); return 2 }
-        request["path"] = absolute(args.removeFirst())
-        request["args"] = args + program
-    case "shot":
-        guard let file = args.first else { print(agentUsage); return 2 }
-        request["path"] = absolute(file)
-    case "click":
-        request["double"] = flag("--double")
-        request["right"] = flag("--right")
-        numbers(["x", "y"])
-    case "drag": numbers(["x", "y", "x2", "y2"])
-    case "scroll": numbers(["x", "y", "dy", "dx"])
-    case "type": request["text"] = (args + program).joined(separator: " ")
-    case "key": request["keys"] = args.first ?? ""
-    default:
-        print(agentUsage)
-        return 2
-    }
-
-    if command == "stop" {
-        _ = AgentSocket.send(request)
+    // For the user (also over SSH), not for agents.
+    if command == "_lock" || command == "_unlock" {
+        AgentControl.setLocked(command == "_lock")
         return 0
     }
-    guard startAgentServer() else {
-        fputs("Agent workspace did not start, see ~/.config/wux-pro/wux.log\n", stderr)
-        return 1
+    if command == "notify" { return notifyUser(args) }
+
+    if (inputCommands.contains(command) || ["run", "open", "stop"].contains(command)) && AgentControl.isLocked {
+        fputs(AgentControl.lockedMessage + "\n", stderr)
+        return AgentControl.lockedExitCode
     }
 
+    var log: String?
     if command == "run" {
-        let log = option("--log")
-        guard !program.isEmpty else { print(agentUsage); return 2 }
-        return spawnInWorkspace(program, log: log)
+        while let first = args.first {
+            if first == "--log", args.count > 1 { log = args[1]; args.removeFirst(2); continue }
+            if first == "--" { args.removeFirst() }
+            break
+        }
+        guard !args.isEmpty else { print(agentUsage); return 2 }
+        guard startAgentServer() else { return serverFailed() }
+        if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true {
+            fputs("agent-ws: the Mac's screen is locked: windows cannot be captured, and move into the workspace only after unlock\n", stderr)
+        }
+        if AgentViewer.dedicatedScreen != nil { _ = openAgentViewer() }
+        return spawnInWorkspace([args[0]] + isolatedBrowserArgs(args[0], Array(args.dropFirst())), log: log)
     }
+
+    var request: [String: Any]
+    do {
+        request = try parseAgentCommand(command, args)
+    } catch {
+        fputs("agent-ws: \((error as? AgentUsageError)?.message ?? "\(error)")\n\(agentUsage)\n", stderr)
+        return 2
+    }
+    if command == "open", let path = request["path"] as? String {
+        request["args"] = isolatedBrowserArgs(path, request["args"] as? [String] ?? [])
+    }
+
+    // Asking about or closing a workspace that is not running must not create a display.
+    if AgentSocket.send(["cmd": "ping"]) == nil {
+        switch command {
+        case "stop": return 0
+        case "windows", "status": print("[]"); return 0
+        case "start", "open", "view":
+            guard startAgentServer() else { return serverFailed() }
+        default:
+            fputs("agent-ws: no agent window, start an app with: agent-ws run -- <command>\n", stderr)
+            return 1
+        }
+    }
+
     if command == "view" {
-        if let screen {
+        if let screen = request["screen"] as? String {
             if screen != "off", !NSScreen.screens.contains(where: { $0.localizedName == screen }) {
                 fputs("no monitor named \(screen), connected: \(NSScreen.screens.map(\.localizedName).joined(separator: ", "))\n", stderr)
                 return 1
@@ -97,22 +161,41 @@ func runAgentCLI(_ arguments: [String]) -> Int32 {
         }
         return openAgentViewer() ? 0 : 1
     }
-    if ["start", "run", "open"].contains(command), AgentViewer.dedicatedScreen != nil { _ = openAgentViewer() }
-    if ["click", "drag", "scroll", "type", "key"].contains(command) { announce(request) }
+    if ["start", "open"].contains(command), AgentViewer.dedicatedScreen != nil { _ = openAgentViewer() }
+    if inputCommands.contains(command) { announce(request) }
     if command == "start" { request["cmd"] = "status" }
 
     guard var reply = AgentSocket.send(request) else {
+        if command == "stop" { return 0 }
         fputs("No reply from the agent workspace\n", stderr)
         return 1
     }
     guard reply.removeValue(forKey: "ok") as? Bool == true else {
         fputs("\(reply["error"] as? String ?? "failed")\n", stderr)
-        return 1
+        return reply["locked"] as? Bool == true ? AgentControl.lockedExitCode : 1
     }
-    if !reply.isEmpty, let data = try? JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys, .withoutEscapingSlashes]) {
+    let output: Any? = command == "windows" || command == "status" ? reply["windows"] : (reply.isEmpty ? nil : reply)
+    if let output, let data = try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys, .withoutEscapingSlashes]) {
         print(String(decoding: data, as: UTF8.self))
     }
     return 0
+}
+
+private func serverFailed() -> Int32 {
+    fputs("Agent workspace did not start, see ~/.config/wux-pro/wux.log\n", stderr)
+    return 1
+}
+
+private func notifyUser(_ args: [String]) -> Int32 {
+    guard let title = args.first else { print(agentUsage); return 2 }
+    let script = Process()
+    script.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    // Text travels as argv, never as script source.
+    script.arguments = ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv) sound name \"Ping\"",
+                        "-e", "end run", title, args.dropFirst().joined(separator: " ")]
+    guard (try? script.run()) != nil else { return 1 }
+    script.waitUntilExit()
+    return script.terminationStatus
 }
 
 /// Tells an open viewer what is about to happen; typed text stays out of the caption.
@@ -131,12 +214,17 @@ private func announce(_ request: [String: Any]) {
     DistributedNotificationCenter.default().postNotificationName(AgentViewer.actionNotification, object: nil, userInfo: action, deliverImmediately: true)
 }
 
+/// LaunchServices drops the caller's environment, so a non-default workspace is passed explicitly.
+private var agentDirEnvironment: [String] {
+    ProcessInfo.processInfo.environment["WUX_AGENT_DIR"].map { ["--env", "WUX_AGENT_DIR=\($0)"] } ?? []
+}
+
 /// Blocks while the workspace starts, so UI callers run it off the main thread.
 func openAgentViewer() -> Bool {
     guard startAgentServer() else { return false }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = ["-n", Bundle.main.bundlePath, "--args", "--agent-view"]
+    open.arguments = ["-n"] + agentDirEnvironment + [Bundle.main.bundlePath, "--args", "--agent-view"]
     guard (try? open.run()) != nil else { return false }
     open.waitUntilExit()
     return open.terminationStatus == 0
@@ -144,16 +232,16 @@ func openAgentViewer() -> Bool {
 
 /// Launched through LaunchServices so macOS checks WUX Pro's own permissions, not the calling terminal's.
 private func startAgentServer() -> Bool {
-    if AgentSocket.send(["cmd": "status"]) != nil { return true }
+    if AgentSocket.send(["cmd": "ping"]) != nil { return true }
     let bundle = Bundle.main.bundlePath
     guard bundle.hasSuffix(".app") else { return false }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = ["-n", "-g", bundle, "--args", "--agent-serve"]
+    open.arguments = ["-n", "-g"] + agentDirEnvironment + [bundle, "--args", "--agent-serve"]
     guard (try? open.run()) != nil else { return false }
-    for _ in 0..<50 {
+    for _ in 0..<150 {
         usleep(200_000)
-        if AgentSocket.send(["cmd": "status"]) != nil { return true }
+        if AgentSocket.send(["cmd": "ping"]) != nil { return true }
     }
     return false
 }

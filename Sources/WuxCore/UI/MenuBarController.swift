@@ -51,6 +51,10 @@ final class MenuBarController: NSObject {
     }
 
     private func observeState() {
+        DistributedNotificationCenter.default().addObserver(forName: AgentControl.lockChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.rebuildMenu()
+        }
+
         ConfigStore.shared.$config
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.rebuildMenu() }
@@ -131,6 +135,8 @@ final class MenuBarController: NSObject {
         viewer.target = self
         menu.addItem(viewer)
 
+        addToggle(menu, title: "Lock Agent Workspace (I take control)", on: AgentControl.isLocked, action: #selector(toggleAgentLock))
+
         let settings = NSMenuItem(title: "Settings & Status...", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
@@ -160,6 +166,7 @@ final class MenuBarController: NSObject {
     @objc private func toggleSwitcher() { ConfigStore.shared.config.switcher.enabled.toggle() }
     @objc private func toggleClipboard() { ConfigStore.shared.config.clipboard.enabled.toggle() }
     @objc private func viewAgentWorkspace() { DispatchQueue.global().async { _ = openAgentViewer() } }
+    @objc private func toggleAgentLock() { AgentControl.setLocked(!AgentControl.isLocked) }
     @objc private func openClipboard() { ClipboardManager.shared.toggleOverlay() }
     @objc private func toggleSpaces() { ConfigStore.shared.config.spaceManager.enabled.toggle() }
     @objc private func toggleDrag() { ConfigStore.shared.config.windowDrag.enabled.toggle() }
