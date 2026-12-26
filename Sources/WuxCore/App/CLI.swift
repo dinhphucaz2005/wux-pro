@@ -32,6 +32,8 @@ func handleCLI(_ args: [String]) -> Int32? {
           WuxPro --build-status [--json]  Running and queued builds, memory, disk, build folders
           WuxPro --build-cancel ID Cancel a queued or running build
           WuxPro --agent CMD      Agent workspace (agent-ws): run and drive apps without taking focus (--agent for help)
+          WuxPro --cluster-status  State of the waiting Claude session (supervised by the menu-bar app)
+          WuxPro --cluster-supervise  Run that supervisor in the foreground, without the app
           WuxPro --bubble-panel   Show/hide the monitor panel of the running app's bubble
           WuxPro --ask QUESTION   Ask the assistant about this machine and its builds
           WuxPro --self-test      Run internal unit & integration smoke checks
@@ -154,6 +156,13 @@ func handleCLI(_ args: [String]) -> Int32? {
 
     case "--agent-view":
         return AgentViewer.run()
+
+    case "--cluster-supervise":
+        return runClusterSupervisor()
+
+    case "--cluster-status":
+        print((try? String(contentsOfFile: ClusterSupervisor.statePath, encoding: .utf8)) ?? "{\"state\":\"off\"}")
+        return 0
 
     case "--bubble-panel":
         DistributedNotificationCenter.default().postNotificationName(BubbleOverlay.togglePanelNotification, object: nil, deliverImmediately: true)

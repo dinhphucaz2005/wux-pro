@@ -277,6 +277,27 @@ struct BuildConfig: Codable, Equatable {
     }
 }
 
+/// The Claude session this Mac keeps waiting for the user's other machines.
+struct ClusterConfig: Codable, Equatable {
+    var enabled: Bool = true
+    var name: String = "mac-mini-worker"
+    var repository: String = "~/StudioProjects/personal/pulse-craft"
+    var directory: String = "~/StudioProjects/personal/pc-cluster/dispatch"
+    var capacity: Int = 4
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ClusterConfig()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? d.name
+        repository = try c.decodeIfPresent(String.self, forKey: .repository) ?? d.repository
+        directory = try c.decodeIfPresent(String.self, forKey: .directory) ?? d.directory
+        capacity = try c.decodeIfPresent(Int.self, forKey: .capacity) ?? d.capacity
+    }
+}
+
 struct BubbleConfig: Codable, Equatable {
     var enabled: Bool = true
     var x: Double?
@@ -305,6 +326,7 @@ struct WuxConfig: Codable, Equatable {
     var dropdown: DropdownConfig = DropdownConfig()
     var build: BuildConfig = BuildConfig()
     var bubble: BubbleConfig = BubbleConfig()
+    var cluster: ClusterConfig = ClusterConfig()
 
     init() {}
 
@@ -323,6 +345,7 @@ struct WuxConfig: Codable, Equatable {
         dropdown = try c.decodeIfPresent(DropdownConfig.self, forKey: .dropdown) ?? d.dropdown
         build = try c.decodeIfPresent(BuildConfig.self, forKey: .build) ?? d.build
         bubble = try c.decodeIfPresent(BubbleConfig.self, forKey: .bubble) ?? d.bubble
+        cluster = try c.decodeIfPresent(ClusterConfig.self, forKey: .cluster) ?? d.cluster
     }
 }
 

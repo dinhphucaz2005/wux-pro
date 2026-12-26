@@ -539,6 +539,16 @@ func runSelfTest() -> Int32 {
         check("Agent keys accept Linux names", save?.0 == 1 && save?.1 == .maskCommand && AgentWorkspace.parseKeys("Return")?.0 == 36 && AgentWorkspace.parseKeys("hyper+s") == nil)
     }
 
+    // Cluster supervisor decisions (no process is started)
+    do {
+        let delays = [1, 2, 3, 50].map { ClusterSupervisor.backoff(failures: $0) }
+        check("Cluster restart backs off and caps", delays == [5, 10, 20, 600], "\(delays)")
+        check("Cluster stops retrying fast when consent is needed",
+              ClusterSupervisor.userActionNeeded(in: "Enable Remote Control? (y/n)") != nil && ClusterSupervisor.userActionNeeded(in: "segfault") == nil)
+        let legacy = "{\"mouse\":{\"enabled\":true}}".data(using: .utf8)!
+        check("Config without a cluster block decodes", (try? JSONDecoder().decode(WuxConfig.self, from: legacy))?.cluster == ClusterConfig())
+    }
+
     print(failures == 0 ? "ALL SELF-TESTS PASSED" : "\(failures) SELF-TEST(S) FAILED")
     return failures == 0 ? 0 : 1
 }

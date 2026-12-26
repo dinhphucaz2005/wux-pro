@@ -1,9 +1,11 @@
 import AppKit
+import Combine
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController?
     private var settingsWindow: NSWindow?
+    private var clusterWatch: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Accessory (menu bar) app without Dock icon
@@ -85,6 +87,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         BubbleOverlay.shared.start()
         AgentStatusPanel.shared.start()
+        // Follows the config, including its initial value: the menu's off switch only edits the config.
+        clusterWatch = ConfigStore.shared.$config.map(\.cluster).removeDuplicates()
+            .sink { ClusterSupervisor.shared.apply($0) }
         ClipboardManager.shared.startMonitoring()
         MouseManager.shared.startMonitoring()
         TypingManager.shared.startMonitoring()
@@ -99,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ClusterSupervisor.shared.stop()
         EventTapManager.shared.stop()
         MouseManager.shared.stopMonitoring()
         TypingManager.shared.stopMonitoring()

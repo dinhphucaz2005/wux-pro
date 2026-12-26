@@ -57,6 +57,10 @@ agent-ws stop
 
 Toàn bộ lệnh, cách xem/khoá và giới hạn trên macOS: [docs/agent-ws.md](docs/agent-ws.md). API bên dưới là Unix socket `~/.config/wux-pro/agent.sock` (chỉ user hiện tại), mỗi kết nối một dòng JSON.
 
+## Cluster Worker
+
+Giữ sẵn một phiên Claude (Remote Control) để máy khác gọi sang làm việc: [docs/cluster.md](docs/cluster.md).
+
 ## Hàng đợi build
 
 Nhiều agent ở nhiều worktree build qua đây để không tranh hết CPU và đĩa:

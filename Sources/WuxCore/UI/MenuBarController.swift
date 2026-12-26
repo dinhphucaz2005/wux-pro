@@ -50,7 +50,31 @@ final class MenuBarController: NSObject {
         rebuildMenu()
     }
 
+    private func clusterItem(_ cluster: ClusterConfig) -> NSMenuItem {
+        let status = ClusterSupervisor.shared.snapshot
+        let item = NSMenuItem(title: "Cluster Worker: \(cluster.enabled ? status.state : "off")", action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        let lines = [status.detail].filter { !$0.isEmpty } + (status.sessions.isEmpty ? ["no sessions"] : status.sessions)
+        for line in lines {
+            let row = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+            row.isEnabled = false
+            menu.addItem(row)
+        }
+        menu.addItem(.separator())
+        addToggle(menu, title: "Keep a Claude Session Waiting", on: cluster.enabled, action: #selector(toggleCluster))
+        for (title, action) in [("Restart Now", #selector(restartCluster)), ("Open Log", #selector(openClusterLog))] {
+            let row = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            row.target = self
+            menu.addItem(row)
+        }
+        item.submenu = menu
+        return item
+    }
+
     private func observeState() {
+        NotificationCenter.default.addObserver(forName: ClusterSupervisor.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.rebuildMenu()
+        }
         DistributedNotificationCenter.default().addObserver(forName: AgentControl.lockChanged, object: nil, queue: .main) { [weak self] _ in
             self?.rebuildMenu()
         }
@@ -137,6 +161,8 @@ final class MenuBarController: NSObject {
 
         addToggle(menu, title: "Lock Agent Workspace (I take control)", on: AgentControl.isLocked, action: #selector(toggleAgentLock))
 
+        menu.addItem(clusterItem(cfg.cluster))
+
         let settings = NSMenuItem(title: "Settings & Status...", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
@@ -167,6 +193,9 @@ final class MenuBarController: NSObject {
     @objc private func toggleClipboard() { ConfigStore.shared.config.clipboard.enabled.toggle() }
     @objc private func viewAgentWorkspace() { DispatchQueue.global().async { _ = openAgentViewer() } }
     @objc private func toggleAgentLock() { AgentControl.setLocked(!AgentControl.isLocked) }
+    @objc private func toggleCluster() { ConfigStore.shared.config.cluster.enabled.toggle() }
+    @objc private func restartCluster() { ClusterSupervisor.shared.restart() }
+    @objc private func openClusterLog() { NSWorkspace.shared.open(URL(fileURLWithPath: ClusterSupervisor.logPath)) }
     @objc private func openClipboard() { ClipboardManager.shared.toggleOverlay() }
     @objc private func toggleSpaces() { ConfigStore.shared.config.spaceManager.enabled.toggle() }
     @objc private func toggleDrag() { ConfigStore.shared.config.windowDrag.enabled.toggle() }
