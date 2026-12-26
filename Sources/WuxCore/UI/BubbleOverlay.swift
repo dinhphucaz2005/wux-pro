@@ -104,6 +104,9 @@ private struct MonitorView: View {
             HStack {
                 Text("WUX Monitor").font(.headline)
                 Spacer()
+                Button { DispatchQueue.global().async { _ = openAgentViewer() } } label: { Label("Space ảo", systemImage: "display") }
+                    .controlSize(.small)
+                    .help("Mở cửa sổ xem Agent Workspace")
                 Button(action: close) { Image(systemName: "xmark") }.buttonStyle(.plain)
             }
             meter("CPU", sample.cpuPercent)

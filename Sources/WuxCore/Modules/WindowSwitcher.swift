@@ -233,6 +233,7 @@ final class WindowSwitcher: @unchecked Sendable {
 
                     let frame = AccessibilityHelper.frame(of: axWin) ?? .zero
                     if !minimized && (frame.width < 80 || frame.height < 60) { continue }
+                    if agentDisplay?.contains(frame.origin) == true { continue }
 
                     let title = AccessibilityHelper.stringAttribute(kAXTitleAttribute, of: axWin)
                     let finalTitle = (title?.isEmpty == false) ? title! : (app.localizedName ?? "Window")

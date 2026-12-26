@@ -49,6 +49,8 @@ Màn hình ảo 1920×1080 để agent chạy và điều khiển app mà không
 
 ```bash
 WuxPro --agent run --log app.log -- ./build/bin/pulse_craft   # hoặc: --agent open App.app
+WuxPro --agent view                                            # cửa sổ chỉ xem, mirror workspace lên màn hình của bạn
+WuxPro --agent view --screen LF22T35                          # dành hẳn một màn hình để xem (được nhớ); --screen off để bỏ
 WuxPro --agent windows
 WuxPro --agent shot out.png --window <id>
 WuxPro --agent click 231 141 --window <id>                    # drag, scroll, type, key cmd+s

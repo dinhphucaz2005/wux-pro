@@ -127,6 +127,10 @@ final class MenuBarController: NSObject {
         openClip.target = self
         menu.addItem(openClip)
 
+        let viewer = NSMenuItem(title: "View Agent Workspace", action: #selector(viewAgentWorkspace), keyEquivalent: "")
+        viewer.target = self
+        menu.addItem(viewer)
+
         let settings = NSMenuItem(title: "Settings & Status...", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
@@ -155,6 +159,7 @@ final class MenuBarController: NSObject {
     @objc private func toggleKeymap() { ConfigStore.shared.config.keymap.enabled.toggle() }
     @objc private func toggleSwitcher() { ConfigStore.shared.config.switcher.enabled.toggle() }
     @objc private func toggleClipboard() { ConfigStore.shared.config.clipboard.enabled.toggle() }
+    @objc private func viewAgentWorkspace() { DispatchQueue.global().async { _ = openAgentViewer() } }
     @objc private func openClipboard() { ClipboardManager.shared.toggleOverlay() }
     @objc private func toggleSpaces() { ConfigStore.shared.config.spaceManager.enabled.toggle() }
     @objc private func toggleDrag() { ConfigStore.shared.config.windowDrag.enabled.toggle() }

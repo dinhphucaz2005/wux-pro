@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -6,6 +7,8 @@ Usage: WuxPro --agent <command>   (coordinates are pixels of the window's screen
   start | status | stop            Virtual display where agent apps live; stop also quits them
   run [--log FILE] -- CMD...       Start a program inside the workspace with your env and cwd
   open APP.app [args...]           Start an app bundle inside the workspace
+  view [--screen NAME|off]         Mirror the workspace in a window, or full screen on a monitor
+                                   reserved for it (remembered; opens with start, run and open)
   windows                          Windows of agent apps, frontmost first
   shot FILE.png [--window ID]      Capture a window, or the whole agent display
   click X Y [--double] [--right]   [--window ID]
@@ -40,11 +43,12 @@ func runAgentCLI(_ arguments: [String]) -> Int32 {
     }
     func absolute(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
 
+    let screen = option("--screen")
     let window = option("--window")
     if let window { request["window"] = Int(window) ?? -1 }
 
     switch command {
-    case "start", "status", "stop", "windows": break
+    case "start", "status", "stop", "windows", "view": break
     case "run": break
     case "open":
         guard !args.isEmpty else { print(agentUsage); return 2 }
@@ -80,6 +84,21 @@ func runAgentCLI(_ arguments: [String]) -> Int32 {
         guard !program.isEmpty else { print(agentUsage); return 2 }
         return spawnInWorkspace(program, log: log)
     }
+    if command == "view" {
+        if let screen {
+            if screen != "off", !NSScreen.screens.contains(where: { $0.localizedName == screen }) {
+                fputs("no monitor named \(screen), connected: \(NSScreen.screens.map(\.localizedName).joined(separator: ", "))\n", stderr)
+                return 1
+            }
+            AgentViewer.dedicatedScreen = screen == "off" ? nil : screen
+            DistributedNotificationCenter.default().postNotificationName(AgentViewer.quitNotification, object: nil, deliverImmediately: true)
+            usleep(500_000)
+            if screen == "off" { return 0 }
+        }
+        return openAgentViewer() ? 0 : 1
+    }
+    if ["start", "run", "open"].contains(command), AgentViewer.dedicatedScreen != nil { _ = openAgentViewer() }
+    if ["click", "drag", "scroll", "type", "key"].contains(command) { announce(request) }
     if command == "start" { request["cmd"] = "status" }
 
     guard var reply = AgentSocket.send(request) else {
@@ -94,6 +113,33 @@ func runAgentCLI(_ arguments: [String]) -> Int32 {
         print(String(decoding: data, as: UTF8.self))
     }
     return 0
+}
+
+/// Tells an open viewer what is about to happen; typed text stays out of the caption.
+private func announce(_ request: [String: Any]) {
+    var action: [String: Any] = [:]
+    let command = request["cmd"] as? String ?? ""
+    switch command {
+    case "type": action["text"] = "gõ \((request["text"] as? String ?? "").count) ký tự"
+    case "key": action["text"] = "phím \(request["keys"] as? String ?? "")"
+    default: action["text"] = command
+    }
+    let windows = AgentSocket.send(["cmd": "windows"])?["windows"] as? [[String: Any]]
+    action["window"] = request["window"] ?? windows?.first?["id"]
+    action["x"] = request["x"]
+    action["y"] = request["y"]
+    DistributedNotificationCenter.default().postNotificationName(AgentViewer.actionNotification, object: nil, userInfo: action, deliverImmediately: true)
+}
+
+/// Blocks while the workspace starts, so UI callers run it off the main thread.
+func openAgentViewer() -> Bool {
+    guard startAgentServer() else { return false }
+    let open = Process()
+    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    open.arguments = ["-n", Bundle.main.bundlePath, "--args", "--agent-view"]
+    guard (try? open.run()) != nil else { return false }
+    open.waitUntilExit()
+    return open.terminationStatus == 0
 }
 
 /// Launched through LaunchServices so macOS checks WUX Pro's own permissions, not the calling terminal's.

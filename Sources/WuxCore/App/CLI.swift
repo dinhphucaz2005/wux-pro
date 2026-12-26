@@ -152,6 +152,9 @@ func handleCLI(_ args: [String]) -> Int32? {
     case "--agent-serve":
         return AgentSocket.serve()
 
+    case "--agent-view":
+        return AgentViewer.run()
+
     case "--bubble-panel":
         DistributedNotificationCenter.default().postNotificationName(BubbleOverlay.togglePanelNotification, object: nil, deliverImmediately: true)
         return 0
