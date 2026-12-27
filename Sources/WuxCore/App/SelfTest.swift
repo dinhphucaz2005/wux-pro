@@ -535,6 +535,12 @@ func runSelfTest() -> Int32 {
         check("Agent CLI rejects non-numbers", (try? parseAgentCommand("click", ["10", "a"])) == nil && (try? parseAgentCommand("drag", ["1", "2", "3"])) == nil)
         let typed = try? parseAgentCommand("type", ["--window", "7", "--", "--double", "ok"])
         check("Agent CLI types text after -- verbatim", typed?["text"] as? String == "--double ok" && typed?["double"] == nil)
+        let tree: [Int32: (name: String, parent: Int32)] = [30: ("zsh", 20), 20: ("2.1.358", 10), 10: ("zsh", 1), 50: ("bash", 40), 40: ("agy", 20)]
+        let env = ["CLAUDE_CODE_SESSION_ID": "abcdefgh-1234", "CLAUDE_PID": "20"]
+        let claude = AgentSession.identify(pid: 30, info: { tree[$0] ?? ("", 0) }, env: env)
+        check("Agent session is Claude's session id", claude.key == "claude-abcdefgh" && claude.pid == 20, claude.key)
+        check("Agent session of agy started by Claude is its own", AgentSession.identify(pid: 50, info: { tree[$0] ?? ("", 0) }, env: env).key == "agy-40")
+        check("Agent session without an agent is the shell", AgentSession.identify(pid: 10, info: { tree[$0] ?? ("", 0) }, env: [:]).key == "shell")
         let save = AgentWorkspace.parseKeys("super+s")
         check("Agent keys accept Linux names", save?.0 == 1 && save?.1 == .maskCommand && AgentWorkspace.parseKeys("Return")?.0 == 36 && AgentWorkspace.parseKeys("hyper+s") == nil)
     }

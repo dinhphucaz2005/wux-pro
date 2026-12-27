@@ -6,9 +6,15 @@ private final class ViewerPanel: NSPanel {
     override var canBecomeKey: Bool { AgentControl.isLocked }
 }
 
-/// Window mirroring the agent display, in its own `--agent-view` process. Watch-only until the user
+/// Works on the first click even though the viewer never becomes the active app.
+private final class ViewerButton: NSButton {
+    var key = ""
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Window mirroring the agent display, one session at a time, in its own `--agent-view` process. Watch-only until the user
 /// locks the agents out, then clicks, scrolls and keys in it go to the workspace.
-/// With a dedicated screen set, it covers that monitor without ever taking focus.
+/// A bar of tabs picks the session; with a dedicated screen set, it covers that monitor without ever taking focus.
 final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDelegate, @unchecked Sendable {
     static let quitNotification = Notification.Name("dev.phuc.wux-pro.quit-agent-view")
     static let actionNotification = Notification.Name("dev.phuc.wux-pro.agent-action")
@@ -40,6 +46,14 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
     private let caption = NSTextField(labelWithString: "")
     private var stream: SCStream?
     private var displayID: CGDirectDisplayID?
+    private static let barHeight: CGFloat = 56
+    private let mirror = NSView()
+    private let tabs = NSStackView()
+    private lazy var lockButton = ViewerButton(title: "", target: self, action: #selector(toggleLock))
+    private var sessions: [[String: Any]] = []
+    private var shownWindows = Set<Int>()
+    private var tabsSignature = ""
+    private var polling = false
 
     static func run() -> Int32 {
         // One viewer only: a second launch just brings the first one forward.
@@ -69,15 +83,16 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
     private let sender = DispatchQueue(label: "dev.phuc.wux-pro.viewer-input")
     private var pressedAt: CGPoint?
 
-    /// Where a point of the viewer falls on the agent display, nil outside the mirrored picture.
+    /// Where a point of the window falls on the agent display, nil outside the mirrored picture.
     private func workspacePoint(_ location: NSPoint) -> CGPoint? {
-        guard let content = window.contentView, let displayID else { return nil }
+        guard let displayID else { return nil }
         let display = CGDisplayBounds(displayID)
-        let size = content.bounds.size
+        let size = mirror.bounds.size
         let scale = min(size.width / display.width, size.height / display.height)
         guard scale > 0 else { return nil }
-        let x = (location.x - (size.width - display.width * scale) / 2) / scale
-        let y = ((size.height + display.height * scale) / 2 - location.y) / scale
+        let inside = mirror.convert(location, from: nil)
+        let x = (inside.x - (size.width - display.width * scale) / 2) / scale
+        let y = ((size.height + display.height * scale) / 2 - inside.y) / scale
         guard x >= 0, y >= 0, x < display.width, y < display.height else { return nil }
         return CGPoint(x: x.rounded(), y: y.rounded())
     }
@@ -132,24 +147,39 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
     private func show() {
         window.contentView?.wantsLayer = true
         window.contentView?.layer?.backgroundColor = NSColor.black.cgColor
-        window.contentView?.layer?.contentsGravity = .resizeAspect
+        mirror.wantsLayer = true
+        mirror.layer?.contentsGravity = .resizeAspect
         window.delegate = self
+        tabs.orientation = .horizontal
+        tabs.spacing = 8
         if let content = window.contentView {
-            for label in [idle, caption] {
-                label.textColor = .white
-                label.translatesAutoresizingMaskIntoConstraints = false
-                content.addSubview(label)
-                label.centerXAnchor.constraint(equalTo: content.centerXAnchor).isActive = true
+            for view in [mirror, tabs, lockButton, idle, caption] {
+                view.translatesAutoresizingMaskIntoConstraints = false
+                content.addSubview(view)
             }
-            idle.centerYAnchor.constraint(equalTo: content.centerYAnchor).isActive = true
-            caption.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16).isActive = true
+            NSLayoutConstraint.activate([
+                mirror.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                mirror.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                mirror.topAnchor.constraint(equalTo: content.topAnchor),
+                mirror.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.barHeight),
+                tabs.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
+                tabs.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.barHeight / 2),
+                tabs.trailingAnchor.constraint(lessThanOrEqualTo: lockButton.leadingAnchor, constant: -8),
+                lockButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
+                lockButton.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
+                idle.centerXAnchor.constraint(equalTo: mirror.centerXAnchor),
+                idle.centerYAnchor.constraint(equalTo: mirror.centerYAnchor),
+                caption.centerXAnchor.constraint(equalTo: mirror.centerXAnchor),
+                caption.bottomAnchor.constraint(equalTo: mirror.bottomAnchor, constant: -16),
+            ])
+            for label in [idle, caption] { label.textColor = .white }
             caption.drawsBackground = true
             caption.backgroundColor = NSColor.black.withAlphaComponent(0.75)
             caption.font = .monospacedSystemFont(ofSize: 18, weight: .medium)
             caption.isHidden = true
         }
         if screenName == nil {
-            window.contentAspectRatio = NSSize(width: 16, height: 9)
+            window.setContentSize(NSSize(width: 960, height: 540 + Self.barHeight))
             window.center()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -157,14 +187,99 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
         let events: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .scrollWheel, .keyDown]
         NSEvent.addLocalMonitorForEvents(matching: events) { [unowned self] event in
             if AgentControl.isLocked { return forward(event) ? nil : event }
-            if screenName != nil, event.type == .leftMouseDown, event.clickCount == 2 { exit(0) }
+            if screenName != nil, event.type == .leftMouseDown, event.clickCount == 2, workspacePoint(event.locationInWindow) != nil { exit(0) }
             return event
         }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.follow() }.fire()
     }
 
+    @objc private func toggleLock() {
+        AgentControl.setLocked(!AgentControl.isLocked)
+        follow()
+    }
+
+    @objc private func pick(_ button: ViewerButton) {
+        let key = button.key
+        sender.async { [weak self] in
+            _ = AgentSocket.send(["cmd": "show", "show": key])
+            DispatchQueue.main.async { self?.refresh() }
+        }
+    }
+
+    /// Ask the workspace which sessions have windows, then redraw the tabs and narrow the mirror.
+    private func refresh() {
+        guard !polling else { return }
+        polling = true
+        sender.async { [weak self] in
+            // no server, no sessions: asking must not start one
+            let list = AgentSocket.send(["cmd": "sessions"])?["sessions"] as? [[String: Any]] ?? []
+            DispatchQueue.main.async {
+                self?.polling = false
+                self?.apply(list)
+            }
+        }
+    }
+
+    private func apply(_ list: [[String: Any]]) {
+        sessions = list
+        let width = max(120, min(340, (window.frame.width - 200) / CGFloat(max(1, list.count)) - 8))
+        let signature = "\(width)|" + list.map { "\($0["key"] ?? "")\($0["task"] ?? "")\($0["shown"] ?? "")\($0["alive"] ?? "")\(($0["windows"] as? [Int])?.count ?? 0)" }.joined()
+        if signature != tabsSignature {
+            tabsSignature = signature
+            tabs.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            for session in list {
+                let shown = session["shown"] as? Bool == true
+                let task = session["task"] as? String ?? ""
+                let titles = session["titles"] as? [String] ?? []
+                let head = "\(session["agent"] ?? "") · \(session["project"] ?? "") · \(titles.count) cửa sổ"
+                    + (session["alive"] as? Bool == true ? "" : " · đã kết thúc")
+                let button = ViewerButton(title: "", target: self, action: #selector(pick(_:)))
+                button.key = session["key"] as? String ?? ""
+                // drawn by its layer: a panel that is never active shows no bezel colour
+                button.isBordered = false
+                button.wantsLayer = true
+                button.layer?.cornerRadius = 8
+                button.layer?.backgroundColor = NSColor(white: shown ? 0.28 : 0.12, alpha: 1).cgColor
+                button.layer?.borderWidth = shown ? 2 : 0
+                button.layer?.borderColor = NSColor.systemGreen.cgColor
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.alignment = .center
+                paragraph.lineBreakMode = .byTruncatingTail
+                button.attributedTitle = NSAttributedString(
+                    string: "\(head)\n\(task.isEmpty ? titles.joined(separator: ", ") : task)",
+                    attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 12), .paragraphStyle: paragraph])
+                button.cell?.wraps = true
+                button.widthAnchor.constraint(equalToConstant: width).isActive = true
+                button.heightAnchor.constraint(equalToConstant: Self.barHeight - 12).isActive = true
+                tabs.addArrangedSubview(button)
+            }
+        }
+        let windows = Set(list.first { $0["shown"] as? Bool == true }?["windows"] as? [Int] ?? [])
+        if windows != shownWindows {
+            shownWindows = windows
+            narrow()
+        }
+    }
+
+    /// The mirrored picture holds the shown session's windows only.
+    private func filter(_ content: SCShareableContent, _ display: SCDisplay) -> SCContentFilter {
+        SCContentFilter(display: display, including: content.windows.filter { shownWindows.contains(Int($0.windowID)) })
+    }
+
+    private func narrow() {
+        guard let stream, let displayID else { return }
+        Task { @MainActor in
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let display = content.displays.first(where: { $0.displayID == displayID }) else { return }
+            try? await stream.updateContentFilter(filter(content, display))
+        }
+    }
+
     /// The workspace can stop and come back with a new display while the window stays open.
     private func follow() {
+        lockButton.title = AgentControl.isLocked ? "MỞ KHOÁ AGENT" : "KHOÁ AGENT"
+        lockButton.bezelColor = AgentControl.isLocked ? .systemRed : nil
+        refresh()
         if let screenName {
             // Unplugged monitor: hide instead of jumping onto the user's main screen.
             if let screen = NSScreen.screens.first(where: { $0.localizedName == screenName }) {
@@ -191,7 +306,7 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
         displayID = current
         stream?.stopCapture { _ in }
         stream = nil
-        window.contentView?.layer?.contents = nil
+        mirror.layer?.contents = nil
         guard let current else { return }
         Task { @MainActor in
             do {
@@ -204,7 +319,7 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
                 configuration.width = display.width
                 configuration.height = display.height
                 configuration.minimumFrameInterval = CMTime(value: 1, timescale: 15)
-                let new = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: configuration, delegate: self)
+                let new = SCStream(filter: filter(content, display), configuration: configuration, delegate: self)
                 try new.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
                 try await new.startCapture()
                 stream = new
@@ -217,7 +332,9 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
 
     /// Agent input never moves the real cursor, so draw where it lands.
     private func mark(_ action: [AnyHashable: Any]) {
-        guard let text = action["text"] as? String, let content = window.contentView, let layer = content.layer else { return }
+        guard let text = action["text"] as? String, let layer = mirror.layer else { return }
+        // another session's actions belong to a picture that is not on screen
+        if let id = action["window"] as? Int, !shownWindows.contains(id) { return }
         caption.stringValue = "  \(text)  "
         caption.isHidden = false
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hideCaption), object: nil)
@@ -228,7 +345,7 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
               let dict = info[kCGWindowBounds as String] as? NSDictionary,
               let frame = CGRect(dictionaryRepresentation: dict) else { return }
         let display = CGDisplayBounds(displayID)
-        let size = content.bounds.size
+        let size = mirror.bounds.size
         let scale = min(size.width / display.width, size.height / display.height)
         let at = CGPoint(x: (size.width - display.width * scale) / 2 + (frame.minX - display.minX + x) * scale,
                          y: (size.height + display.height * scale) / 2 - (frame.minY - display.minY + y) * scale)
@@ -247,7 +364,7 @@ final class AgentViewer: NSObject, SCStreamOutput, SCStreamDelegate, NSWindowDel
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard let buffer = sampleBuffer.imageBuffer, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return }
-        window.contentView?.layer?.contents = surface
+        mirror.layer?.contents = surface
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

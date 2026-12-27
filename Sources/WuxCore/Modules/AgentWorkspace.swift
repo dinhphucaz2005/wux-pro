@@ -12,7 +12,10 @@ final class AgentWorkspace: @unchecked Sendable {
     private static let size = CGSize(width: 1920, height: 1080)
 
     private var display: CGVirtualDisplay?
-    private var adopted = Set<pid_t>()
+    /// Apps started for agents, each with the key of the session that started it.
+    private var adopted = [pid_t: String]()
+    /// The session the viewer shows. The others keep working out of sight.
+    private var shown: String?
     private var userApp: NSRunningApplication?
     private var userWindow: CGWindowID?
     private var timer: Timer?
@@ -83,7 +86,7 @@ final class AgentWorkspace: @unchecked Sendable {
 
     /// An agent app that activates itself (launch, dialog) hands focus straight back to the user's app.
     private func guardFocus(_ app: NSRunningApplication) {
-        if owns(app.processIdentifier) {
+        if owner(app.processIdentifier) != nil {
             userApp?.activate()
         } else {
             userApp = app
@@ -91,17 +94,18 @@ final class AgentWorkspace: @unchecked Sendable {
     }
 
     /// Programs started through `run` lead their own session, so apps spawned by `make` or a script count too.
-    private func owns(_ pid: pid_t) -> Bool { adopted.contains(pid) || adopted.contains(getsid(pid)) }
+    private func owner(_ pid: pid_t) -> String? { adopted[pid] ?? adopted[getsid(pid)] }
 
-    func terminateApps() {
-        for pid in adopted {
+    /// Quit the apps of one session, or of all of them.
+    func terminateApps(of session: String? = nil) {
+        for (pid, key) in adopted where session == nil || key == session {
             kill(-pid, SIGTERM)
             kill(pid, SIGTERM)
         }
     }
 
     private func herd() {
-        adopted = adopted.filter { kill($0, 0) == 0 || kill(-$0, 0) == 0 }
+        adopted = adopted.filter { kill($0.key, 0) == 0 || kill(-$0.key, 0) == 0 }
         if !adopted.isEmpty {
             lastUsed = Date()
         } else if Date().timeIntervalSince(lastUsed) > 900 {
@@ -124,7 +128,8 @@ final class AgentWorkspace: @unchecked Sendable {
 
     func handle(_ request: [String: Any]) async throws -> [String: Any] {
         let command = request["cmd"] as? String ?? ""
-        if command != "status" && command != "ping" { await MainActor.run { lastUsed = Date() } }
+        let session = request["session"] as? String
+        if !["status", "ping", "sessions"].contains(command) { await MainActor.run { lastUsed = Date() } }
         let fromUser = request["user"] as? Bool ?? false
         if !fromUser, ["adopt", "open", "click", "drag", "scroll", "type", "key"].contains(command) {
             AgentControl.note(command == "adopt" || command == "open" ? "run" : command)
@@ -134,11 +139,19 @@ final class AgentWorkspace: @unchecked Sendable {
             return [:]
         case "status":
             let b = bounds
-            return ["display": [b.minX, b.minY, b.width, b.height], "apps": adopted.map(Int.init)]
+            return ["display": [b.minX, b.minY, b.width, b.height], "apps": adopted.keys.map(Int.init)]
         case "adopt":
-            guard let pid = request["pid"] as? Int else { throw AgentError(message: "adopt needs pid") }
-            await MainActor.run { _ = adopted.insert(pid_t(pid)) }
+            guard let pid = request["pid"] as? Int, let session else { throw AgentError(message: "adopt needs pid and session") }
+            await MainActor.run { adopted[pid_t(pid)] = session }
             return [:]
+        case "show":
+            guard let key = request["show"] as? String, windows().contains(where: { $0.session == key }) else {
+                throw AgentError(message: "that session has no windows")
+            }
+            await MainActor.run { shown = key }
+            return [:]
+        case "sessions":
+            return ["sessions": await MainActor.run { sessions() }]
         case "open":
             guard let path = request["path"] as? String else { throw AgentError(message: "open needs an .app path") }
             let configuration = NSWorkspace.OpenConfiguration()
@@ -151,17 +164,19 @@ final class AgentWorkspace: @unchecked Sendable {
             guard !running.contains(app.processIdentifier) else {
                 throw AgentError(message: "this app is already running and does not start a second instance; it was left alone")
             }
-            await MainActor.run { _ = adopted.insert(app.processIdentifier) }
+            guard let session else { throw AgentError(message: "open needs a session") }
+            await MainActor.run { adopted[app.processIdentifier] = session }
             return ["pid": Int(app.processIdentifier)]
         case "windows":
-            return ["windows": windows().map { ["id": Int($0.id), "pid": Int($0.pid), "app": $0.app, "title": $0.title,
+            return ["windows": windows(of: session).map { ["id": Int($0.id), "pid": Int($0.pid), "app": $0.app, "title": $0.title,
                                                 "w": Int($0.frame.width), "h": Int($0.frame.height)] }]
         case "shot":
             guard let path = request["path"] as? String else { throw AgentError(message: "shot needs path") }
             let whole = request["wholeDisplay"] as? Bool ?? false
             let id = whole ? nil : request["window"] as? Int
             // Without --window a shot must match what click would hit, so it needs exactly one window.
-            try await shot(window: whole || (id == nil && windows().isEmpty) ? nil : Int(try window(id).id), to: path)
+            try await shot(window: whole || (id == nil && windows(of: session).isEmpty) ? nil : Int(try window(id, of: session).id),
+                           of: session, to: path)
             return ["path": path]
         case "click", "drag", "scroll", "type", "key":
             var local = request
@@ -169,7 +184,7 @@ final class AgentWorkspace: @unchecked Sendable {
             if request["onDisplay"] as? Bool == true {
                 target = try userTarget(&local)
             } else {
-                target = try window(request["window"] as? Int)
+                target = try window(request["window"] as? Int, of: session)
             }
             try input(command, local, window: target, fromUser: fromUser)
             return [:]
@@ -178,22 +193,40 @@ final class AgentWorkspace: @unchecked Sendable {
         }
     }
 
-    private struct Window { let id: CGWindowID; let pid: pid_t; let app: String; let title: String; let frame: CGRect }
+    private struct Window { let id: CGWindowID; let pid: pid_t; let session: String; let app: String; let title: String; let frame: CGRect }
 
-    /// Front-to-back windows of adopted apps.
-    private func windows() -> [Window] {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return list.compactMap { info in
-            guard let id = info[kCGWindowNumber as String] as? CGWindowID,
-                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, owns(pid),
-                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation: dict), frame.width > 1, frame.height > 1 else { return nil }
-            return Window(id: id, pid: pid, app: info[kCGWindowOwnerName as String] as? String ?? "", title: info[kCGWindowName as String] as? String ?? "", frame: frame)
+    /// One entry per session with windows, choosing the one shown when the last choice is gone.
+    private func sessions() -> [[String: Any]] {
+        let all = windows()
+        let keys = Set(all.map(\.session)).sorted()
+        if shown.map({ !keys.contains($0) }) ?? true { shown = all.first?.session }
+        return keys.map { key in
+            let info = AgentSession.load(key)
+            let own = all.filter { $0.session == key }
+            // apps keep tiny helper windows: mirrored, but not counted
+            let visible = own.filter { $0.frame.height > 40 }
+            return ["key": key, "agent": info?.agent ?? key, "project": info?.project ?? "", "task": info?.task ?? "",
+                    "alive": info?.alive ?? false, "shown": key == shown, "windows": own.map { Int($0.id) },
+                    "titles": visible.map { $0.title.isEmpty ? $0.app : $0.title }]
         }
     }
 
-    private func window(_ id: Int?) throws -> Window {
-        let all = windows()
+    /// Front-to-back windows of adopted apps, of one session or of all of them.
+    private func windows(of session: String? = nil) -> [Window] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.compactMap { info in
+            guard let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let key = owner(pid), session == nil || key == session,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: dict), frame.width > 1, frame.height > 1 else { return nil }
+            return Window(id: id, pid: pid, session: key, app: info[kCGWindowOwnerName as String] as? String ?? "", title: info[kCGWindowName as String] as? String ?? "", frame: frame)
+        }
+    }
+
+    private func window(_ id: Int?, of session: String?) throws -> Window {
+        guard let session else { throw AgentError(message: "the request names no session") }
+        let all = windows(of: session)
         guard let id else {
             guard all.count == 1 else {
                 throw AgentError(message: all.isEmpty ? "no agent window, see agent-ws windows" : "pass --window ID, see: agent-ws windows")
@@ -207,7 +240,7 @@ final class AgentWorkspace: @unchecked Sendable {
     /// Input from the viewer is in workspace coordinates: find the window there and make them window-relative.
     /// Keys follow the window the user last pointed at.
     private func userTarget(_ request: inout [String: Any]) throws -> Window {
-        let all = windows()
+        let all = shown.map { windows(of: $0) } ?? [] // only what the viewer shows
         let origin = bounds.origin
         let found: Window?
         if let x = request["x"] as? Double, let y = request["y"] as? Double {
@@ -228,7 +261,7 @@ final class AgentWorkspace: @unchecked Sendable {
         return found
     }
 
-    private func shot(window id: Int?, to path: String) async throws {
+    private func shot(window id: Int?, of session: String?, to path: String) async throws {
         if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true, id != nil {
             throw AgentError(message: "the Mac's screen is locked: windows cannot be captured until the user unlocks it (input still works)")
         }
@@ -236,13 +269,14 @@ final class AgentWorkspace: @unchecked Sendable {
         let filter: SCContentFilter
         let size: CGSize
         if let id {
-            let target = try window(id)
+            let target = try window(id, of: session)
             guard let sc = content.windows.first(where: { $0.windowID == target.id }) else { throw AgentError(message: "window not capturable") }
             filter = SCContentFilter(desktopIndependentWindow: sc)
             size = target.frame.size
         } else {
             guard let sc = content.displays.first(where: { $0.displayID == display?.displayID }) else { throw AgentError(message: "display not capturable") }
-            filter = SCContentFilter(display: sc, excludingWindows: [])
+            let own = Set(windows(of: session).map(\.id))
+            filter = SCContentFilter(display: sc, including: content.windows.filter { own.contains($0.windowID) })
             size = Self.size
         }
         // One pixel per point, so coordinates read off the image are the ones click takes.

@@ -83,7 +83,8 @@ enum AgentSocket {
                     continue
                 }
                 if command == "stop" {
-                    DispatchQueue.main.sync { workspace.terminateApps() }
+                    let session = request["session"] as? String
+                    DispatchQueue.main.sync { workspace.terminateApps(of: session) }
                     // The display stays until the idle timeout: recreating it reshuffles the user's displays,
                     // and macOS may keep the old one online while the physical displays sleep.
                     write(["ok": true], to: client)

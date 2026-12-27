@@ -14,6 +14,7 @@ Cần quyền **Accessibility** và **Screen & System Audio Recording** cho WUX 
 ## Lệnh
 
 ```bash
+agent-ws task "đang làm gì"            # hiện trên tab của phiên này
 agent-ws run --log app.log -- ./build/bin/pulse_craft   # in {"log":…,"pid":…}
 agent-ws open /System/Applications/Calculator.app
 agent-ws windows                       # [{"id","pid","app","title","w","h"}]; status cũng vậy
@@ -24,10 +25,16 @@ agent-ws scroll X Y DY --window <id>   # DY dương = cuộn xuống, tính theo
 agent-ws type "xin chào" --window <id>
 agent-ws key cmd+s --window <id>       # cmd (hoặc super), ctrl, alt, shift
 agent-ws notify "Cần bạn" "nội dung"   # thông báo macOS khi người dùng phải quyết định
-agent-ws stop                          # tắt mọi app trong workspace
+agent-ws stop                          # tắt app của phiên này
 ```
 
-`--window` chỉ được bỏ khi workspace có đúng một cửa sổ. Workspace dùng chung giữa các phiên agent: chỉ thao tác cửa sổ có `pid` của mình; `stop` tắt app của tất cả.
+`--window` chỉ được bỏ khi phiên có đúng một cửa sổ.
+
+## Mỗi phiên một không gian riêng
+
+Mỗi phiên Claude hoặc agy chỉ thấy, điều khiển, chụp và `stop` được app của mình; các phiên làm việc song song trên cùng màn ảo. Cửa sổ xem hiện **một phiên mỗi lúc**: bấm tab dưới đáy (hoặc `agent-ws show <key>`, dành cho người dùng) để đổi, phiên bị ẩn vẫn chạy. Nút khoá nằm cạnh các tab.
+
+Cửa sổ của các phiên vẫn chồng nhau trên màn ảo: app tự ngừng vẽ khi bị che (một số app Chromium) có thể cho ảnh cũ.
 
 Khác Linux: phím tắt của app Mac dùng `cmd`, không phải `ctrl`.
 
