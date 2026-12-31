@@ -67,6 +67,11 @@ final class WindowDragManager: @unchecked Sendable {
         }
     }
 
+    /// AX calls on our own windows run AppKit in-process, which traps off the main thread.
+    private func queue(for pid: pid_t) -> DispatchQueue {
+        pid == getpid() ? .main : axQueue
+    }
+
     private func beginDrag(at point: CGPoint, isResize: Bool, bringToFront: Bool) -> EventTapAction {
         guard let hit = AccessibilityHelper.windowElement(at: point),
               let frame = AccessibilityHelper.frame(of: hit.window) else {
@@ -102,7 +107,7 @@ final class WindowDragManager: @unchecked Sendable {
         lock.unlock()
 
         if bringToFront {
-            axQueue.async {
+            queue(for: hit.pid).async {
                 AccessibilityHelper.raise(window: hit.window, pid: hit.pid)
             }
         }
@@ -127,7 +132,7 @@ final class WindowDragManager: @unchecked Sendable {
         switch session.mode {
         case .move:
             let newOrigin = CGPoint(x: session.startFrame.origin.x + dx, y: session.startFrame.origin.y + dy)
-            axQueue.async {
+            queue(for: session.pid).async {
                 AccessibilityHelper.setPosition(newOrigin, of: session.window)
             }
 
@@ -156,7 +161,7 @@ final class WindowDragManager: @unchecked Sendable {
             }
 
             let target = CGRect(x: x, y: y, width: w, height: h)
-            axQueue.async {
+            queue(for: session.pid).async {
                 if horiz < 0 || vert < 0 {
                     AccessibilityHelper.setPosition(target.origin, of: session.window)
                 }
